@@ -80,15 +80,15 @@ static const ue_offsets g_default = {
     .has_ulevel_actors = true,
     .has_ulevel_owning_world = false,
 
-    /* [field offset | HYPOTHESIS | non verificato: lobby non popola posizioni]
-     * SDK dump 43.10 dice 0x1B0, community Windows dice 0x130.
-     * Fallback auto-scan a runtime prova entrambi + range 0x100-0x220. */
+    /* [field offset | SDK dump 43.10-CL60118918 + 43.11-CL60803671 | confirmed]
+     * AActor::RootComponent = USceneComponent* a 0x1B0, size 0x8.
+     * Confermato dal dump AActor completo. Stabile tra 43.10 e 43.11. */
     .aactor_root_component = 0x1B0,
     .has_aactor_root_component = true,
 
-    /* [field offset | HYPOTHESIS | non verificato: lobby non popola posizioni]
-     * SDK dump 43.10 dice 0x140 (double), community Windows dice 0x11C (float).
-     * Fallback auto-scan a runtime prova entrambi i tipi. */
+    /* [field offset | SDK dump 43.11-CL60803671 | confirmed]
+     * USceneComponent::RelativeLocation = FVector a 0x140 (3 double, UE5 LWC).
+     * USceneComponent::RelativeRotation = FRotator a 0x158 (3 double). */
     .uscene_relative_location = 0x140,
     .uscene_relative_rotation = 0x158,
     .has_uscene_relative_location = true,
