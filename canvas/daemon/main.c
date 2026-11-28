@@ -3284,21 +3284,51 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     uint32_t cam_off = 0;
                     if (chain_scan_camera_offset(&ctx, pcm, &cam_off)) {
                         uint32_t old_cache = mutable_off.apcm_camera_cache_private;
+                        bool old_float = mutable_off.fmvi_location_is_float;
                         mutable_off.apcm_camera_cache_private = cam_off;
                         mutable_off.apcm_pov_in_cache_entry = 0;
-                        if (chain_read_camera(&ctx, controller, &camera)) {
+                        /* try double layout first */
+                        mutable_off.fmvi_location_is_float = false;
+                        mutable_off.fmvi_location = 0x0;
+                        mutable_off.fmvi_rotation = 0x18;
+                        mutable_off.fmvi_fov = 0x30;
+                        if (chain_read_camera(&ctx, controller, &camera)
+                            && (camera.position.x != 0.0
+                                || camera.position.y != 0.0
+                                || camera.position.z != 0.0)) {
                             fprintf(stderr,
-                                    "[scan] camera: PCM+0x%x "
+                                    "[scan] camera dbl: PCM+0x%x "
                                     "pos=(%.0f,%.0f,%.0f) fov=%.1f\n",
                                     cam_off,
                                     camera.position.x, camera.position.y,
                                     camera.position.z, camera.fov);
                         } else {
-                            mutable_off.apcm_camera_cache_private = old_cache;
-                            fprintf(stderr,
-                                    "[scan] camera: PCM+0x%x trovato ma "
-                                    "read fallita, ripristino 0x%x\n",
-                                    cam_off, old_cache);
+                            /* try float layout: loc(12)+rot(12)+fov(4) */
+                            mutable_off.fmvi_location_is_float = true;
+                            mutable_off.fmvi_location = 0x0;
+                            mutable_off.fmvi_rotation = 0x0C;
+                            mutable_off.fmvi_fov = 0x18;
+                            if (chain_read_camera(&ctx, controller, &camera)
+                                && (camera.position.x != 0.0
+                                    || camera.position.y != 0.0
+                                    || camera.position.z != 0.0)) {
+                                fprintf(stderr,
+                                        "[scan] camera flt: PCM+0x%x "
+                                        "pos=(%.0f,%.0f,%.0f) fov=%.1f\n",
+                                        cam_off,
+                                        camera.position.x, camera.position.y,
+                                        camera.position.z, camera.fov);
+                            } else {
+                                mutable_off.apcm_camera_cache_private = old_cache;
+                                mutable_off.fmvi_location_is_float = old_float;
+                                mutable_off.fmvi_location = 0x0;
+                                mutable_off.fmvi_rotation = 0x18;
+                                mutable_off.fmvi_fov = 0x30;
+                                fprintf(stderr,
+                                        "[scan] camera: PCM+0x%x trovato ma "
+                                        "read fallita, ripristino 0x%x\n",
+                                        cam_off, old_cache);
+                            }
                         }
                     } else {
                         fprintf(stderr,
@@ -3363,7 +3393,8 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     }
                 }
 
-                /* try match-tarray actors (streaming level w+0x2f0) */
+                /* try match-tarray actors (streaming level w+0x2f0)
+                 * uses Outer validation: RC->Outer(+0x20) == Actor */
                 if (!found_pos && match_actors_avail
                     && match_tarray_obj != 0) {
                     uint64_t ta_d = 0;
@@ -3388,19 +3419,29 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         for (rco = 0x100; rco <= 0x300
                              && !found_pos; rco += 8) {
                             uint64_t co[20];
-                            int rd = 0;
+                            int vld = 0;
                             memset(co, 0, sizeof(co));
                             for (si = 0; si < tc; si++) {
-                                uint64_t c = 0;
-                                if (mem_read_ptr(&ctx.target,
+                                uint64_t c = 0, outer = 0;
+                                if (!mem_read_ptr(&ctx.target,
                                         ap[si] + rco, &c)
-                                    && c != 0
-                                    && mem_ptr_plausible(c)) {
+                                    || c == 0
+                                    || !mem_ptr_plausible(c))
+                                    continue;
+                                if (!mem_read_ptr(&ctx.target,
+                                        c + 0x20, &outer))
+                                    continue;
+                                if (outer == ap[si]) {
                                     co[si] = c;
-                                    rd++;
+                                    vld++;
                                 }
                             }
-                            if (rd < 3) continue;
+                            if (vld < 3) continue;
+                            fprintf(stderr,
+                                "[scan] match-tarray RC +0x%x: "
+                                "%d/%d outer-ok\n", rco, vld, tc);
+
+                            /* try RelativeLocation doubles */
                             for (lo = 0x40; lo <= 0x500
                                  && !found_pos; lo += 8) {
                                 vec3 fst = {0};
@@ -3410,8 +3451,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     double xyz[3];
                                     if (co[si] == 0) continue;
                                     if (!mem_read(&ctx.target,
-                                            co[si] + lo,
-                                            xyz, 24))
+                                            co[si] + lo, xyz, 24))
                                         continue;
                                     vec3 p = vec3_make(
                                         xyz[0], xyz[1], xyz[2]);
@@ -3420,31 +3460,20 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                         continue;
                                     if (p.x == 0 && p.y == 0
                                         && p.z == 0) continue;
-                                    if (!hf) {
-                                        fst = p; hf = true;
-                                    }
+                                    if (!hf) { fst = p; hf = true; }
                                     pc++;
                                     if (pc >= 3
                                         && vec3_length(
                                             vec3_sub(p, fst))
-                                            > 100.0) {
+                                            > 100.0)
                                         found_pos = true;
-                                    }
                                 }
                                 if (found_pos) {
-                                    mutable_off
-                                      .aactor_root_component = rco;
-                                    mutable_off
-                                      .has_aactor_root_component
-                                      = true;
-                                    mutable_off
-                                      .uscene_relative_location = lo;
-                                    mutable_off
-                                      .has_uscene_relative_location
-                                      = true;
-                                    mutable_off
-                                      .uscene_location_is_float
-                                      = false;
+                                    mutable_off.aactor_root_component = rco;
+                                    mutable_off.has_aactor_root_component = true;
+                                    mutable_off.uscene_relative_location = lo;
+                                    mutable_off.has_uscene_relative_location = true;
+                                    mutable_off.uscene_location_is_float = false;
                                     position_locked = true;
                                     fprintf(stderr,
                                         "[scan] posizione "
@@ -3453,61 +3482,50 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                         rco, lo);
                                 }
                             }
+
+                            /* try FTransform fallback */
                             if (!found_pos) {
-                            for (lo = 0x40; lo <= 0x500
-                                 && !found_pos; lo += 4) {
-                                vec3 fst = {0};
-                                bool hf = false;
-                                int pc = 0;
+                                uint32_t ft_off_arr[20];
+                                int ft_hits = 0;
+                                uint32_t best_ft = 0;
+                                memset(ft_off_arr, 0, sizeof(ft_off_arr));
                                 for (si = 0; si < tc; si++) {
-                                    float ff[3];
+                                    uint32_t to = 0;
+                                    bool tf = false;
+                                    vec3 tp;
                                     if (co[si] == 0) continue;
-                                    if (!mem_read(&ctx.target,
-                                            co[si] + lo,
-                                            ff, 12))
-                                        continue;
-                                    vec3 p = vec3_make(
-                                        (double)ff[0],
-                                        (double)ff[1],
-                                        (double)ff[2]);
-                                    if (!vec3_finite(p)) continue;
-                                    if (!vec3_plausible(p, 2e7))
-                                        continue;
-                                    if (p.x == 0 && p.y == 0
-                                        && p.z == 0) continue;
-                                    if (!hf) {
-                                        fst = p; hf = true;
+                                    if (chain_find_ftransform_in_rc(
+                                            &ctx, co[si], 0xC00,
+                                            &to, &tf, &tp)) {
+                                        ft_off_arr[si] = to;
+                                        ft_hits++;
+                                        if (ft_hits == 1) best_ft = to;
                                     }
-                                    pc++;
-                                    if (pc >= 3
-                                        && vec3_length(
-                                            vec3_sub(p, fst))
-                                            > 100.0) {
+                                }
+                                if (ft_hits >= 2) {
+                                    int cons = 0;
+                                    for (si = 0; si < tc; si++) {
+                                        if (ft_off_arr[si] == best_ft
+                                            && ft_off_arr[si] != 0)
+                                            cons++;
+                                    }
+                                    if (cons >= 2) {
+                                        mutable_off.aactor_root_component = rco;
+                                        mutable_off.has_aactor_root_component = true;
+                                        mutable_off.uscene_relative_location = best_ft;
+                                        mutable_off.has_uscene_relative_location = true;
+                                        mutable_off.uscene_location_is_float = false;
+                                        position_locked = true;
                                         found_pos = true;
+                                        fprintf(stderr,
+                                            "[scan] posizione "
+                                            "(match-tarray FT): "
+                                            "rc=+0x%x trans=+0x%x "
+                                            "(%d/%d)\n",
+                                            rco, best_ft,
+                                            cons, ft_hits);
                                     }
                                 }
-                                if (found_pos) {
-                                    mutable_off
-                                      .aactor_root_component = rco;
-                                    mutable_off
-                                      .has_aactor_root_component
-                                      = true;
-                                    mutable_off
-                                      .uscene_relative_location = lo;
-                                    mutable_off
-                                      .has_uscene_relative_location
-                                      = true;
-                                    mutable_off
-                                      .uscene_location_is_float
-                                      = true;
-                                    position_locked = true;
-                                    fprintf(stderr,
-                                        "[scan] posizione "
-                                        "(match-tarray flt): "
-                                        "rc=+0x%x loc=+0x%x\n",
-                                        rco, lo);
-                                }
-                            }
                             }
                         }
                     }

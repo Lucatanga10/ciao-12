@@ -66,6 +66,7 @@ static const ue_offsets g_default = {
     .has_fmvi_location = true,
     .has_fmvi_rotation = true,
     .has_fmvi_fov = true,
+    .fmvi_location_is_float = false,
 
     /* [field offset | Frida probe 2026-11-25 | verified live]
      * Level+0xe0->TArray actors, confermato: 280 attori in lobby */

@@ -228,12 +228,35 @@ bool chain_read_camera(const chain_ctx *ctx, uint64_t controller,
         + ctx->off->apcm_camera_cache_private
         + ctx->off->apcm_pov_in_cache_entry;
 
-    if (!chain_read_vector(ctx, pov + ctx->off->fmvi_location, &out->position)) {
-        return false;
+    if (ctx->off->fmvi_location_is_float) {
+        float fp[3];
+        if (!mem_read(&ctx->target, pov + ctx->off->fmvi_location, fp, sizeof(fp))) {
+            return false;
+        }
+        out->position = vec3_make((double)fp[0], (double)fp[1], (double)fp[2]);
+        if (!vec3_plausible(out->position, 2e8)) {
+            return false;
+        }
+    } else {
+        if (!chain_read_vector(ctx, pov + ctx->off->fmvi_location, &out->position)) {
+            return false;
+        }
     }
-    if (!chain_read_rotator(ctx, pov + ctx->off->fmvi_rotation, &out->rotation)) {
-        return false;
+
+    if (ctx->off->fmvi_location_is_float) {
+        float fr[3];
+        if (!mem_read(&ctx->target, pov + ctx->off->fmvi_rotation, fr, sizeof(fr))) {
+            return false;
+        }
+        out->rotation.pitch = (double)fr[0];
+        out->rotation.yaw = (double)fr[1];
+        out->rotation.roll = (double)fr[2];
+    } else {
+        if (!chain_read_rotator(ctx, pov + ctx->off->fmvi_rotation, &out->rotation)) {
+            return false;
+        }
     }
+
     if (!mem_read_f32(&ctx->target, pov + ctx->off->fmvi_fov, &fov)) {
         return false;
     }
@@ -399,6 +422,30 @@ int chain_collect_actors(const chain_ctx *ctx, uint64_t world,
 #define SCAN_LOC_MAX 0x500u
 #define SCAN_DIVERSITY 100.0
 
+static int validate_rc_offset(const chain_ctx *ctx,
+                              const uint64_t *actors, int actor_count,
+                              uint32_t rc_off,
+                              uint64_t *out_components)
+{
+    int valid = 0;
+    int i;
+    for (i = 0; i < actor_count; ++i) {
+        uint64_t rc = 0;
+        uint64_t outer = 0;
+        out_components[i] = 0;
+        if (actors[i] == 0) continue;
+        if (!mem_read_ptr(&ctx->target, actors[i] + rc_off, &rc)) continue;
+        if (rc == 0 || !mem_ptr_plausible(rc)) continue;
+        if (!mem_looks_like_uobject(&ctx->target, rc)) continue;
+        if (!mem_read_ptr(&ctx->target, rc + 0x20, &outer)) continue;
+        if (outer == actors[i]) {
+            out_components[i] = rc;
+            valid++;
+        }
+    }
+    return valid;
+}
+
 static bool scan_try_doubles(const chain_ctx *ctx,
                              const uint64_t *components, int comp_count,
                              uint32_t loc_off, int *out_pos_count)
@@ -525,22 +572,20 @@ bool chain_autoscan_position(const chain_ctx *ctx, uint64_t world,
         return false;
     }
 
+    /* Phase 1: find RC offset via Outer validation (RC->Outer == Actor) */
     for (rc_off = SCAN_RC_MIN; rc_off <= SCAN_RC_MAX; rc_off += SCAN_RC_STEP) {
         uint64_t components[SCAN_ACTORS];
-        int readable = 0;
+        int valid;
 
-        memset(components, 0, sizeof(components));
-        for (i = 0; i < test_count; ++i) {
-            uint64_t comp = 0;
-            if (mem_read_ptr(&ctx->target, actor_ptrs[i] + rc_off, &comp)) {
-                components[i] = comp;
-                readable += 1;
-            }
-        }
-        if (readable < 3) {
+        valid = validate_rc_offset(ctx, actor_ptrs, test_count,
+                                   rc_off, components);
+        if (valid < test_count / 3 && valid < 3) {
             continue;
         }
+        fprintf(stderr, "[scan] RC candidate +0x%x: %d/%d outer-validated\n",
+                rc_off, valid, test_count);
 
+        /* Phase 2a: try RelativeLocation (doubles then floats) */
         for (loc_off = SCAN_LOC_MIN; loc_off <= SCAN_LOC_MAX; loc_off += 8) {
             int pos_count = 0;
             if (scan_try_doubles(ctx, components, test_count,
@@ -559,6 +604,81 @@ bool chain_autoscan_position(const chain_ctx *ctx, uint64_t world,
                 *out_rc_off = rc_off;
                 *out_loc_off = loc_off;
                 *out_loc_is_float = true;
+                return true;
+            }
+        }
+
+        /* Phase 2b: RelativeLocation gave zeros — try ComponentToWorld FTransform.
+         * FTransform = Quat(32) + Translation(24) + Scale3D(24) = 80 bytes.
+         * We scan for Scale3D=(1,1,1) and extract Translation. */
+        {
+            uint32_t ft_offsets[SCAN_ACTORS];
+            int ft_hits = 0;
+            uint32_t best_ft_off = 0;
+
+            memset(ft_offsets, 0, sizeof(ft_offsets));
+            for (i = 0; i < test_count; ++i) {
+                uint32_t t_off = 0;
+                bool t_float = false;
+                vec3 t_pos;
+                if (components[i] == 0) continue;
+                if (chain_find_ftransform_in_rc(ctx, components[i],
+                        0xC00, &t_off, &t_float, &t_pos)) {
+                    ft_offsets[i] = t_off;
+                    ft_hits++;
+                    if (ft_hits == 1) best_ft_off = t_off;
+                }
+            }
+            if (ft_hits >= 2) {
+                int consensus = 0;
+                for (i = 0; i < test_count; ++i) {
+                    if (ft_offsets[i] == best_ft_off && ft_offsets[i] != 0) {
+                        consensus++;
+                    }
+                }
+                if (consensus >= 2) {
+                    *out_rc_off = rc_off;
+                    *out_loc_off = best_ft_off;
+                    *out_loc_is_float = false;
+                    fprintf(stderr,
+                            "[scan] ComponentToWorld hit: rc=+0x%x "
+                            "translation=+0x%x (%d/%d consensus)\n",
+                            rc_off, best_ft_off, consensus, ft_hits);
+                    return true;
+                }
+            }
+        }
+    }
+
+    /* Phase 3: fallback — no Outer validation, brute force (old behavior)
+     * but with stricter diversity: require 5+ positions, not just 3 */
+    for (rc_off = SCAN_RC_MIN; rc_off <= SCAN_RC_MAX; rc_off += SCAN_RC_STEP) {
+        uint64_t components[SCAN_ACTORS];
+        int readable = 0;
+
+        memset(components, 0, sizeof(components));
+        for (i = 0; i < test_count; ++i) {
+            uint64_t comp = 0;
+            if (mem_read_ptr(&ctx->target, actor_ptrs[i] + rc_off, &comp)
+                && comp != 0 && mem_ptr_plausible(comp)) {
+                components[i] = comp;
+                readable += 1;
+            }
+        }
+        if (readable < 5) {
+            continue;
+        }
+
+        for (loc_off = SCAN_LOC_MIN; loc_off <= SCAN_LOC_MAX; loc_off += 8) {
+            int pos_count = 0;
+            if (scan_try_doubles(ctx, components, test_count,
+                                 loc_off, &pos_count) && pos_count >= 5) {
+                *out_rc_off = rc_off;
+                *out_loc_off = loc_off;
+                *out_loc_is_float = false;
+                fprintf(stderr, "[scan] brute-force hit: rc=+0x%x loc=+0x%x "
+                        "dbl pos=%d (no outer validation)\n",
+                        rc_off, loc_off, pos_count);
                 return true;
             }
         }
@@ -614,21 +734,14 @@ bool chain_autoscan_position_level(const chain_ctx *ctx, uint64_t level,
         return false;
     }
 
+    /* Phase 1: Outer-validated RC scan + RelativeLocation + FTransform */
     for (rc_off = SCAN_RC_MIN; rc_off <= SCAN_RC_MAX; rc_off += SCAN_RC_STEP) {
         uint64_t components[SCAN_ACTORS];
-        int readable = 0;
+        int valid;
 
-        memset(components, 0, sizeof(components));
-        for (i = 0; i < test_count; ++i) {
-            uint64_t comp = 0;
-            if (mem_read_ptr(&ctx->target, actor_ptrs[i] + rc_off, &comp)) {
-                components[i] = comp;
-                readable += 1;
-            }
-        }
-        if (readable < 3) {
-            continue;
-        }
+        valid = validate_rc_offset(ctx, actor_ptrs, test_count,
+                                   rc_off, components);
+        if (valid < test_count / 3 && valid < 3) continue;
 
         for (loc_off = SCAN_LOC_MIN; loc_off <= SCAN_LOC_MAX; loc_off += 8) {
             int pos_count = 0;
@@ -649,6 +762,40 @@ bool chain_autoscan_position_level(const chain_ctx *ctx, uint64_t level,
                 *out_loc_off = loc_off;
                 *out_loc_is_float = true;
                 return true;
+            }
+        }
+
+        /* FTransform fallback for this validated RC */
+        {
+            uint32_t ft_offsets[SCAN_ACTORS];
+            int ft_hits = 0;
+            uint32_t best_ft_off = 0;
+
+            memset(ft_offsets, 0, sizeof(ft_offsets));
+            for (i = 0; i < test_count; ++i) {
+                uint32_t t_off = 0;
+                bool t_float = false;
+                vec3 t_pos;
+                if (components[i] == 0) continue;
+                if (chain_find_ftransform_in_rc(ctx, components[i],
+                        0xC00, &t_off, &t_float, &t_pos)) {
+                    ft_offsets[i] = t_off;
+                    ft_hits++;
+                    if (ft_hits == 1) best_ft_off = t_off;
+                }
+            }
+            if (ft_hits >= 2) {
+                int consensus = 0;
+                for (i = 0; i < test_count; ++i) {
+                    if (ft_offsets[i] == best_ft_off && ft_offsets[i] != 0)
+                        consensus++;
+                }
+                if (consensus >= 2) {
+                    *out_rc_off = rc_off;
+                    *out_loc_off = best_ft_off;
+                    *out_loc_is_float = false;
+                    return true;
+                }
             }
         }
     }
@@ -893,6 +1040,42 @@ bool chain_scan_camera_offset(const chain_ctx *ctx, uint64_t pcm,
 
         *out_cache_offset = off;
         return true;
+    }
+
+    /* float-based: 3 floats + 3 floats (rotation) + float FOV */
+    for (off = 0x100; off <= 0x2000; off += 4) {
+        float floc[3], frot[3], ffov;
+        vec3 fv;
+        double fmag;
+        int fnz;
+
+        if (!mem_read(&ctx->target, pcm + off, floc, sizeof(floc))) continue;
+        fv = vec3_make((double)floc[0], (double)floc[1], (double)floc[2]);
+        if (!vec3_finite(fv)) continue;
+        fnz = (floc[0] != 0.0f) + (floc[1] != 0.0f) + (floc[2] != 0.0f);
+        if (fnz < 2) continue;
+        fmag = vec3_length(fv);
+        if (fmag < 1000.0 || fmag > 2e8) continue;
+
+        if (!mem_read(&ctx->target, pcm + off + 0x0C, frot, sizeof(frot))) continue;
+        if (!isfinite(frot[0]) || !isfinite(frot[1]) || !isfinite(frot[2])) continue;
+        if (!mem_read_f32(&ctx->target, pcm + off + 0x18, &ffov)) continue;
+        if (ffov > 50.0f && ffov < 140.0f) {
+            fprintf(stderr, "[scan] camera float-layout: PCM+0x%x "
+                    "pos=(%.0f,%.0f,%.0f) fov=%.1f\n",
+                    off, fv.x, fv.y, fv.z, ffov);
+            *out_cache_offset = off;
+            return true;
+        }
+
+        /* no rotation/FOV but position looks valid */
+        if (fmag > 10000.0) {
+            fprintf(stderr, "[scan] camera float-relaxed: PCM+0x%x "
+                    "pos=(%.0f,%.0f,%.0f)\n",
+                    off, fv.x, fv.y, fv.z);
+            *out_cache_offset = off;
+            return true;
+        }
     }
 
     return false;
