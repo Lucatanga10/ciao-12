@@ -53,21 +53,20 @@ static const ue_offsets g_default = {
     .has_apc_player_state = false,
 
     /* [field offset | SDK dump 43.11-CL60803671 | confirmed: PCM+0x15A0]
-     * Vecchio valore 0x1580 era sbagliato di 0x20 — camera leggeva zero.
-     * FCameraCacheEntry: TimeStamp(float,4)+pad(4) + FMinimalViewInfo.
-     * POV a +0x10 ipotesi, FOV confermato a PCM+0x15B0 = cache+0x10. */
+     * FCameraCacheEntry: layout non standard — FOV confermato a cache+0x10
+     * (PCM+0x15B0 = 79.5 dal Frida probe).
+     * Layout derivato: FOV a +0x10 dentro il cache entry, non a +0x30. */
     .apcm_camera_cache_private = 0x15A0,
-    .apcm_pov_in_cache_entry = 0x10,
+    .apcm_pov_in_cache_entry = 0x0,
     .has_apcm_camera_cache_private = true,
     .has_apcm_pov_in_cache_entry = true,
 
-    /* [layout | SDK FMinimalViewInfo standard UE5 LWC]
-     * Loc(3d=0x18) + Rot(3d=0x18) + FOV(f32).
-     * Se il POV offset sopra e' giusto, FOV = PCM+0x15A0+0x10+0x30 = PCM+0x15E0.
-     * Se FOV non torna, il camera scanner corregge a runtime. */
-    .fmvi_location = 0x0,
-    .fmvi_rotation = 0x18,
-    .fmvi_fov = 0x30,
+    /* [layout | derivato da FOV confermato a cache+0x10]
+     * FOV=0x10 e' l'unico offset confermato dentro il cache entry.
+     * Location e Rotation sono ipotesi — scanner camera corregge a runtime. */
+    .fmvi_location = 0x20,
+    .fmvi_rotation = 0x38,
+    .fmvi_fov = 0x10,
     .has_fmvi_location = true,
     .has_fmvi_rotation = true,
     .has_fmvi_fov = true,

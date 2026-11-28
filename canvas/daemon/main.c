@@ -411,10 +411,63 @@ static int run_live(const cli_options *options, const ue_offsets *off)
 
         memset(&camera, 0, sizeof(camera));
 
-        if (chain_resolve_world(&ctx, &world) &&
-            chain_local_controller(&ctx, world, &controller) &&
-            chain_read_camera(&ctx, controller, &camera)) {
-            chain_ok = true;
+        {
+            bool step_world = chain_resolve_world(&ctx, &world);
+            bool step_ctrl = false;
+            bool step_cam = false;
+            if (step_world)
+                step_ctrl = chain_local_controller(&ctx, world, &controller);
+            if (step_ctrl)
+                step_cam = chain_read_camera(&ctx, controller, &camera);
+            if (step_cam)
+                chain_ok = true;
+
+            if (!chain_ok && diag_tick < 5) {
+                fprintf(stderr,
+                    "[chain] world=%d(0x%llx) ctrl=%d(0x%llx) cam=%d\n",
+                    step_world, (unsigned long long)world,
+                    step_ctrl, (unsigned long long)controller,
+                    step_cam);
+                if (step_ctrl && !step_cam) {
+                    uint64_t pcm = 0;
+                    mem_read_ptr(&ctx.target,
+                        controller + ctx.off->apc_player_camera_manager,
+                        &pcm);
+                    fprintf(stderr,
+                        "[chain] PCM=0x%llx cache_off=0x%x pov_off=0x%x "
+                        "fov_off=0x%x\n",
+                        (unsigned long long)pcm,
+                        ctx.off->apcm_camera_cache_private,
+                        ctx.off->apcm_pov_in_cache_entry,
+                        ctx.off->fmvi_fov);
+                    if (pcm != 0) {
+                        uint64_t pov_base = pcm
+                            + ctx.off->apcm_camera_cache_private
+                            + ctx.off->apcm_pov_in_cache_entry;
+                        float fov_test = 0;
+                        uint8_t raw[64];
+                        mem_read_f32(&ctx.target,
+                            pov_base + ctx.off->fmvi_fov,
+                            &fov_test);
+                        fprintf(stderr,
+                            "[chain] pov_base=0x%llx fov_at=0x%llx "
+                            "fov_val=%.2f\n",
+                            (unsigned long long)pov_base,
+                            (unsigned long long)(pov_base + ctx.off->fmvi_fov),
+                            fov_test);
+                        if (mem_read(&ctx.target, pov_base, raw, 64)) {
+                            int ri;
+                            fprintf(stderr, "[chain] raw cache+0x00: ");
+                            for (ri = 0; ri < 32; ri++)
+                                fprintf(stderr, "%02x", raw[ri]);
+                            fprintf(stderr, "\n[chain] raw cache+0x20: ");
+                            for (ri = 32; ri < 64; ri++)
+                                fprintf(stderr, "%02x", raw[ri]);
+                            fprintf(stderr, "\n");
+                        }
+                    }
+                }
+            }
         }
 
         /* camera fallback: PCM zeros → read pawn position */
