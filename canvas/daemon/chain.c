@@ -393,10 +393,10 @@ int chain_collect_actors(const chain_ctx *ctx, uint64_t world,
 
 #define SCAN_ACTORS 20
 #define SCAN_RC_MIN 0x100u
-#define SCAN_RC_MAX 0x220u
+#define SCAN_RC_MAX 0x300u
 #define SCAN_RC_STEP 8u
-#define SCAN_LOC_MIN 0x100u
-#define SCAN_LOC_MAX 0x200u
+#define SCAN_LOC_MIN 0x40u
+#define SCAN_LOC_MAX 0x500u
 #define SCAN_DIVERSITY 100.0
 
 static bool scan_try_doubles(const chain_ctx *ctx,
@@ -868,6 +868,28 @@ bool chain_scan_camera_offset(const chain_ctx *ctx, uint64_t pcm,
         if (!(fov > 50.0f) || !(fov < 140.0f)) {
             continue;
         }
+
+        *out_cache_offset = off;
+        return true;
+    }
+
+    /* relaxed: 3 doubles with 2+ non-zero, magnitude 1K..2e7,
+       no rotation/FOV layout required */
+    for (off = 0x100; off <= 0x2000; off += 8) {
+        double loc[3];
+        vec3 v;
+        double mag;
+        int nz;
+
+        if (!mem_read(&ctx->target, pcm + off, loc, sizeof(loc))) {
+            continue;
+        }
+        v = vec3_make(loc[0], loc[1], loc[2]);
+        if (!vec3_finite(v)) continue;
+        nz = (loc[0] != 0.0) + (loc[1] != 0.0) + (loc[2] != 0.0);
+        if (nz < 2) continue;
+        mag = vec3_length(v);
+        if (mag < 1000.0 || mag > 2e7) continue;
 
         *out_cache_offset = off;
         return true;

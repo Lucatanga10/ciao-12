@@ -3354,14 +3354,168 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         mutable_off.has_uscene_relative_location = true;
                         mutable_off.uscene_location_is_float = is_float;
                         position_locked = true;
+                        found_pos = true;
                         fprintf(stderr,
                                 "[scan] posizione (persistent): "
                                 "rc=+0x%x loc=+0x%x %s\n",
                                 rc_off, loc_off,
                                 is_float ? "float" : "double");
-                    } else {
+                    }
+                }
+
+                /* try match-tarray actors (streaming level w+0x2f0) */
+                if (!found_pos && match_actors_avail
+                    && match_tarray_obj != 0) {
+                    uint64_t ta_d = 0;
+                    int32_t ta_n = 0;
+                    chain_read_tarray(&ctx, match_tarray_obj + 0x140,
+                                      &ta_d, &ta_n);
+                    if (ta_n > 10) {
+                        uint64_t ap[20];
+                        int tc = 0, stp = ta_n / 20;
+                        int si;
+                        if (stp < 1) stp = 1;
+                        for (si = 3; si < ta_n && tc < 20;
+                             si += stp) {
+                            uint64_t a = 0;
+                            if (mem_read_ptr(&ctx.target,
+                                    ta_d + (uint64_t)si * 8, &a)
+                                && a != 0
+                                && mem_ptr_plausible(a))
+                                ap[tc++] = a;
+                        }
+                        uint32_t rco, lo;
+                        for (rco = 0x100; rco <= 0x300
+                             && !found_pos; rco += 8) {
+                            uint64_t co[20];
+                            int rd = 0;
+                            memset(co, 0, sizeof(co));
+                            for (si = 0; si < tc; si++) {
+                                uint64_t c = 0;
+                                if (mem_read_ptr(&ctx.target,
+                                        ap[si] + rco, &c)
+                                    && c != 0
+                                    && mem_ptr_plausible(c)) {
+                                    co[si] = c;
+                                    rd++;
+                                }
+                            }
+                            if (rd < 3) continue;
+                            for (lo = 0x40; lo <= 0x500
+                                 && !found_pos; lo += 8) {
+                                vec3 fst = {0};
+                                bool hf = false;
+                                int pc = 0;
+                                for (si = 0; si < tc; si++) {
+                                    double xyz[3];
+                                    if (co[si] == 0) continue;
+                                    if (!mem_read(&ctx.target,
+                                            co[si] + lo,
+                                            xyz, 24))
+                                        continue;
+                                    vec3 p = vec3_make(
+                                        xyz[0], xyz[1], xyz[2]);
+                                    if (!vec3_finite(p)) continue;
+                                    if (!vec3_plausible(p, 2e7))
+                                        continue;
+                                    if (p.x == 0 && p.y == 0
+                                        && p.z == 0) continue;
+                                    if (!hf) {
+                                        fst = p; hf = true;
+                                    }
+                                    pc++;
+                                    if (pc >= 3
+                                        && vec3_length(
+                                            vec3_sub(p, fst))
+                                            > 100.0) {
+                                        found_pos = true;
+                                    }
+                                }
+                                if (found_pos) {
+                                    mutable_off
+                                      .aactor_root_component = rco;
+                                    mutable_off
+                                      .has_aactor_root_component
+                                      = true;
+                                    mutable_off
+                                      .uscene_relative_location = lo;
+                                    mutable_off
+                                      .has_uscene_relative_location
+                                      = true;
+                                    mutable_off
+                                      .uscene_location_is_float
+                                      = false;
+                                    position_locked = true;
+                                    fprintf(stderr,
+                                        "[scan] posizione "
+                                        "(match-tarray dbl): "
+                                        "rc=+0x%x loc=+0x%x\n",
+                                        rco, lo);
+                                }
+                            }
+                            if (!found_pos) {
+                            for (lo = 0x40; lo <= 0x500
+                                 && !found_pos; lo += 4) {
+                                vec3 fst = {0};
+                                bool hf = false;
+                                int pc = 0;
+                                for (si = 0; si < tc; si++) {
+                                    float ff[3];
+                                    if (co[si] == 0) continue;
+                                    if (!mem_read(&ctx.target,
+                                            co[si] + lo,
+                                            ff, 12))
+                                        continue;
+                                    vec3 p = vec3_make(
+                                        (double)ff[0],
+                                        (double)ff[1],
+                                        (double)ff[2]);
+                                    if (!vec3_finite(p)) continue;
+                                    if (!vec3_plausible(p, 2e7))
+                                        continue;
+                                    if (p.x == 0 && p.y == 0
+                                        && p.z == 0) continue;
+                                    if (!hf) {
+                                        fst = p; hf = true;
+                                    }
+                                    pc++;
+                                    if (pc >= 3
+                                        && vec3_length(
+                                            vec3_sub(p, fst))
+                                            > 100.0) {
+                                        found_pos = true;
+                                    }
+                                }
+                                if (found_pos) {
+                                    mutable_off
+                                      .aactor_root_component = rco;
+                                    mutable_off
+                                      .has_aactor_root_component
+                                      = true;
+                                    mutable_off
+                                      .uscene_relative_location = lo;
+                                    mutable_off
+                                      .has_uscene_relative_location
+                                      = true;
+                                    mutable_off
+                                      .uscene_location_is_float
+                                      = true;
+                                    position_locked = true;
+                                    fprintf(stderr,
+                                        "[scan] posizione "
+                                        "(match-tarray flt): "
+                                        "rc=+0x%x loc=+0x%x\n",
+                                        rco, lo);
+                                }
+                            }
+                            }
+                        }
+                    }
+                    if (!found_pos) {
                         scan_cooldown = options->fps * 2;
                     }
+                } else if (!found_pos) {
+                    scan_cooldown = options->fps * 2;
                 }
             }
             if (scan_cooldown > 0) {
@@ -3374,6 +3528,14 @@ static int run_live(const cli_options *options, const ue_offsets *off)
             }
 
             /* --- Raccolta attori --- */
+            bool cam_at_origin =
+                camera.position.x == 0.0 &&
+                camera.position.y == 0.0 &&
+                camera.position.z == 0.0;
+            double collect_dist = cam_at_origin
+                ? 1e9
+                : options->max_meters * 100.0;
+
             if (guobj_found && pawn_pos_locked) {
                 actor_count = chain_collect_via_guobj(
                     &ctx, world, guobj_objects,
@@ -3381,33 +3543,40 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     pawn_rc_off, pawn_loc_off,
                     pawn_loc_float,
                     real_pawn, camera.position,
-                    options->max_meters * 100.0,
+                    collect_dist,
                     actors, OJBS_MAX_ACTORS,
                     guobj_direct);
                 if (actor_count == 0 && position_locked) {
                     actor_count = chain_collect_actors(
                         &ctx, world, real_pawn,
                         camera.position,
-                        options->max_meters * 100.0,
+                        collect_dist,
                         actors, OJBS_MAX_ACTORS);
                 }
-            } else if (match_actors_avail && ftransform_locked) {
+            } else if (match_actors_avail &&
+                       (ftransform_locked || position_locked)) {
                 actor_count = chain_collect_actors_from_tarray(
                     &ctx, match_tarray_obj + 0x140,
                     self_pawn, camera.position,
-                    options->max_meters * 100.0,
+                    collect_dist,
                     actors, OJBS_MAX_ACTORS);
             } else if (levels_found) {
                 actor_count = chain_collect_actors_all_levels(
                     &ctx, world, levels_offset,
                     self_pawn, camera.position,
-                    options->max_meters * 100.0,
+                    collect_dist,
+                    actors, OJBS_MAX_ACTORS);
+            } else if (position_locked) {
+                actor_count = chain_collect_actors(
+                    &ctx, world, self_pawn,
+                    camera.position,
+                    collect_dist,
                     actors, OJBS_MAX_ACTORS);
             } else {
                 actor_count = chain_collect_actors(
                     &ctx, world, self_pawn,
                     camera.position,
-                    options->max_meters * 100.0,
+                    collect_dist,
                     actors, OJBS_MAX_ACTORS);
             }
 
