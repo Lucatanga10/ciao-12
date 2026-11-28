@@ -1564,6 +1564,25 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         "found (%d RC candidates)\n",
                         rc_cand);
                     pawn_probe_done:;
+                    if (pawn_pos_locked) {
+                        mutable_off.aactor_root_component
+                            = pawn_rc_off;
+                        mutable_off.has_aactor_root_component
+                            = true;
+                        mutable_off.uscene_relative_location
+                            = pawn_loc_off;
+                        mutable_off.has_uscene_relative_location
+                            = true;
+                        mutable_off.uscene_location_is_float
+                            = pawn_loc_float;
+                        position_locked = true;
+                        fprintf(stderr,
+                            "[dump] offsets synced: "
+                            "rc=0x%x loc=0x%x %s\n",
+                            pawn_rc_off, pawn_loc_off,
+                            pawn_loc_float
+                                ? "float" : "double");
+                    }
                 }
 
                 /* --- UWorld UObject map (all ptrs) --- */
@@ -3365,6 +3384,13 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     options->max_meters * 100.0,
                     actors, OJBS_MAX_ACTORS,
                     guobj_direct);
+                if (actor_count == 0 && position_locked) {
+                    actor_count = chain_collect_actors(
+                        &ctx, world, real_pawn,
+                        camera.position,
+                        options->max_meters * 100.0,
+                        actors, OJBS_MAX_ACTORS);
+                }
             } else if (match_actors_avail && ftransform_locked) {
                 actor_count = chain_collect_actors_from_tarray(
                     &ctx, match_tarray_obj + 0x140,

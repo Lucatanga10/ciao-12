@@ -1333,6 +1333,10 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
     }
     if (pa_num <= 0 || pa_num > 200) return 0;
 
+    static int coll_frame = 0;
+    coll_frame++;
+    bool coll_verbose = (coll_frame <= 5
+                         || coll_frame % 300 == 0);
     int diag_ps = 0;
     int handles_tried = 0;
     int resolved_ok = 0;
@@ -1361,7 +1365,7 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
             lo = (uint32_t)(handle & 0xFFFFFFFF);
             hi = (uint32_t)(handle >> 32);
             if (lo < 2 || lo > 500000) continue;
-            if (hi != lo && hi != 0) continue;
+            if (hi != lo) continue;
 
             handles_tried++;
 
@@ -1369,7 +1373,7 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
                                           guobj_item_size,
                                           handle, &pawn,
                                           direct)) {
-                if (diag_ps < 3) {
+                if (coll_verbose && diag_ps < 3) {
                     fprintf(stderr,
                         "[coll] PS[%d]+0x%x "
                         "h=0x%llx resolve fail\n",
@@ -1381,7 +1385,7 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
             resolved_ok++;
             if (pawn == skip_actor) {
                 found_handle = true;
-                if (diag_ps < 3) {
+                if (coll_verbose && diag_ps < 3) {
                     fprintf(stderr,
                         "[coll] PS[%d]+0x%x "
                         "h=0x%llx = self\n",
@@ -1396,7 +1400,7 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
 
             if (!mem_read_ptr(&ctx->target,
                               pawn + rc_off, &rc)) {
-                if (diag_ps < 3) {
+                if (coll_verbose && diag_ps < 3) {
                     fprintf(stderr,
                         "[coll] PS[%d]+0x%x "
                         "pawn=0x%llx rc read fail\n",
@@ -1406,7 +1410,7 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
                 continue;
             }
             if (rc == 0 || !mem_ptr_plausible(rc)) {
-                if (diag_ps < 3) {
+                if (coll_verbose && diag_ps < 3) {
                     fprintf(stderr,
                         "[coll] PS[%d]+0x%x "
                         "pawn rc=0x%llx bad\n",
@@ -1440,7 +1444,7 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
             if (vec3_length(pos) < 100.0) continue;
             pos_ok++;
 
-            if (diag_ps < 3) {
+            if (coll_verbose && diag_ps < 3) {
                 fprintf(stderr,
                     "[coll] PS[%d]+0x%x "
                     "pawn=0x%llx "
@@ -1464,7 +1468,7 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
             found_handle = true;
             break;
         }
-        if (diag_ps < 3 && !found_handle) {
+        if (coll_verbose && diag_ps < 3 && !found_handle) {
             fprintf(stderr,
                 "[coll] PS[%d] no valid handle "
                 "in 0x100..0x600\n", i);
@@ -1472,12 +1476,14 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
         diag_ps++;
     }
 
-    fprintf(stderr,
-        "[coll] pa=%d htried=%d "
-        "resolved=%d rc=%d pos=%d "
-        "=> %d\n",
-        pa_num, handles_tried,
-        resolved_ok, rc_ok, pos_ok, count);
+    if (coll_verbose) {
+        fprintf(stderr,
+            "[coll] pa=%d htried=%d "
+            "resolved=%d rc=%d pos=%d "
+            "=> %d\n",
+            pa_num, handles_tried,
+            resolved_ok, rc_ok, pos_ok, count);
+    }
 
     return count;
 }
