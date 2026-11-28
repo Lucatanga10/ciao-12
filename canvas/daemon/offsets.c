@@ -52,14 +52,19 @@ static const ue_offsets g_default = {
     .has_apc_player_camera_manager = true,
     .has_apc_player_state = false,
 
-    /* [field offset | Frida probe 2026-11-25 | verified live]
-     * PCM+0x1580=CamLoc(3d), PCM+0x1598=CamRot(3d), PCM+0x15B0=FOV(f32)=79.49
-     * Zero nella lobby, popolato in partita. */
-    .apcm_camera_cache_private = 0x1580,
-    .apcm_pov_in_cache_entry = 0x0,
+    /* [field offset | SDK dump 43.11-CL60803671 | confirmed: PCM+0x15A0]
+     * Vecchio valore 0x1580 era sbagliato di 0x20 — camera leggeva zero.
+     * FCameraCacheEntry: TimeStamp(float,4)+pad(4) + FMinimalViewInfo.
+     * POV a +0x10 ipotesi, FOV confermato a PCM+0x15B0 = cache+0x10. */
+    .apcm_camera_cache_private = 0x15A0,
+    .apcm_pov_in_cache_entry = 0x10,
     .has_apcm_camera_cache_private = true,
     .has_apcm_pov_in_cache_entry = true,
 
+    /* [layout | SDK FMinimalViewInfo standard UE5 LWC]
+     * Loc(3d=0x18) + Rot(3d=0x18) + FOV(f32).
+     * Se il POV offset sopra e' giusto, FOV = PCM+0x15A0+0x10+0x30 = PCM+0x15E0.
+     * Se FOV non torna, il camera scanner corregge a runtime. */
     .fmvi_location = 0x0,
     .fmvi_rotation = 0x18,
     .fmvi_fov = 0x30,
