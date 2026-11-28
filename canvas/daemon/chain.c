@@ -286,18 +286,53 @@ bool chain_actor_position(const chain_ctx *ctx, uint64_t actor, vec3 *out)
         return false;
     }
 
+    /* primary: RelativeLocation from RootComponent */
     if (ctx->off->uscene_location_is_float) {
         float raw[3];
-        if (!mem_read(&ctx->target,
-                      root + ctx->off->uscene_relative_location,
-                      raw, sizeof(raw))) {
-            return false;
+        if (mem_read(&ctx->target,
+                     root + ctx->off->uscene_relative_location,
+                     raw, sizeof(raw))) {
+            *out = vec3_make((double)raw[0], (double)raw[1], (double)raw[2]);
+            if (vec3_plausible(*out, OJBS_WORLD_LIMIT)
+                && vec3_length(*out) >= 100.0) {
+                return true;
+            }
         }
-        *out = vec3_make((double)raw[0], (double)raw[1], (double)raw[2]);
-        return vec3_plausible(*out, OJBS_WORLD_LIMIT);
+    } else {
+        if (chain_read_vector(ctx,
+                root + ctx->off->uscene_relative_location, out)) {
+            if (vec3_length(*out) >= 100.0) {
+                return true;
+            }
+        }
     }
 
-    return chain_read_vector(ctx, root + ctx->off->uscene_relative_location, out);
+    /* fallback: FRepMovement.Location at actor+0x100 (3 doubles) */
+    {
+        double rm[3];
+        if (mem_read(&ctx->target, actor + 0x100, rm, 24)) {
+            vec3 p = vec3_make(rm[0], rm[1], rm[2]);
+            if (vec3_finite(p) && vec3_plausible(p, OJBS_WORLD_LIMIT)
+                && vec3_length(p) >= 100.0) {
+                *out = p;
+                return true;
+            }
+        }
+    }
+
+    /* fallback: ComponentToWorld via FTransform scan in RC */
+    if (root != 0 && mem_ptr_plausible(root)) {
+        uint32_t ft_off;
+        bool ft_fl;
+        vec3 ft_pos;
+        if (chain_find_ftransform_in_rc(ctx, root, 0xC00,
+                &ft_off, &ft_fl, &ft_pos)) {
+            *out = ft_pos;
+            return true;
+        }
+    }
+
+    return false;
 }
 
 int chain_collect_actors(const chain_ctx *ctx, uint64_t world,
@@ -1235,6 +1270,50 @@ bool chain_find_ftransform_in_rc(const chain_ctx *ctx, uint64_t rc_addr,
         }
     }
 
+    /* Pass 3: direct double translation scan — no Scale3D requirement.
+     * Look for 3 consecutive doubles with plausible world coordinates
+     * (all finite, at least 2 non-zero, length > 500 and < 2e7). */
+    for (off = 0x20; off + 0x18 <= to_read; off += 8) {
+        double td[3];
+        vec3 pos;
+        int nz;
+        memcpy(td, buf + off, 24);
+        if (!isfinite(td[0]) || !isfinite(td[1]) || !isfinite(td[2])) {
+            continue;
+        }
+        pos = vec3_make(td[0], td[1], td[2]);
+        if (!vec3_plausible(pos, OJBS_WORLD_LIMIT)) continue;
+        if (vec3_length(pos) < 500.0) continue;
+        nz = (fabs(td[0]) > 50.0) + (fabs(td[1]) > 50.0)
+           + (fabs(td[2]) > 50.0);
+        if (nz < 2) continue;
+        *out_translation_off = off;
+        *out_is_float = false;
+        if (out_pos) *out_pos = pos;
+        return true;
+    }
+
+    /* Pass 4: same but floats */
+    for (off = 0x10; off + 0x0C <= to_read; off += 4) {
+        float tf[3];
+        vec3 pos;
+        int nz;
+        memcpy(tf, buf + off, 12);
+        if (!isfinite(tf[0]) || !isfinite(tf[1]) || !isfinite(tf[2])) {
+            continue;
+        }
+        pos = vec3_make((double)tf[0], (double)tf[1], (double)tf[2]);
+        if (!vec3_plausible(pos, OJBS_WORLD_LIMIT)) continue;
+        if (vec3_length(pos) < 500.0) continue;
+        nz = (fabsf(tf[0]) > 50.0f) + (fabsf(tf[1]) > 50.0f)
+           + (fabsf(tf[2]) > 50.0f);
+        if (nz < 2) continue;
+        *out_translation_off = off;
+        *out_is_float = true;
+        if (out_pos) *out_pos = pos;
+        return true;
+    }
+
     return false;
 }
 
@@ -1626,27 +1705,58 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
             }
             rc_ok++;
 
-            if (loc_float) {
-                float fxyz[3];
-                if (!mem_read(&ctx->target,
-                              rc + loc_off, fxyz, 12)) {
-                    continue;
+            {
+                bool got_pos = false;
+                if (loc_float) {
+                    float fxyz[3];
+                    if (mem_read(&ctx->target,
+                                  rc + loc_off, fxyz, 12)) {
+                        pos = vec3_make((double)fxyz[0],
+                                        (double)fxyz[1],
+                                        (double)fxyz[2]);
+                        if (vec3_finite(pos)
+                            && vec3_plausible(pos, OJBS_WORLD_LIMIT)
+                            && vec3_length(pos) >= 100.0)
+                            got_pos = true;
+                    }
+                } else {
+                    double dxyz[3];
+                    if (mem_read(&ctx->target,
+                                  rc + loc_off, dxyz, 24)) {
+                        pos = vec3_make(dxyz[0], dxyz[1], dxyz[2]);
+                        if (vec3_finite(pos)
+                            && vec3_plausible(pos, OJBS_WORLD_LIMIT)
+                            && vec3_length(pos) >= 100.0)
+                            got_pos = true;
+                    }
                 }
-                pos = vec3_make((double)fxyz[0],
-                                (double)fxyz[1],
-                                (double)fxyz[2]);
-            } else {
-                double dxyz[3];
-                if (!mem_read(&ctx->target,
-                              rc + loc_off, dxyz, 24)) {
-                    continue;
+                /* fallback: FRepMovement.Location at pawn+0x100 */
+                if (!got_pos) {
+                    double rm[3];
+                    if (mem_read(&ctx->target,
+                                  pawn + 0x100, rm, 24)) {
+                        pos = vec3_make(rm[0], rm[1], rm[2]);
+                        if (vec3_finite(pos)
+                            && vec3_plausible(pos, OJBS_WORLD_LIMIT)
+                            && vec3_length(pos) >= 100.0)
+                            got_pos = true;
+                    }
                 }
-                pos = vec3_make(dxyz[0], dxyz[1], dxyz[2]);
+                /* fallback: ComponentToWorld in RC */
+                if (!got_pos && rc != 0
+                    && mem_ptr_plausible(rc)) {
+                    uint32_t ft_off;
+                    bool ft_fl;
+                    vec3 ft_pos;
+                    if (chain_find_ftransform_in_rc(
+                            ctx, rc, 0xC00,
+                            &ft_off, &ft_fl, &ft_pos)) {
+                        pos = ft_pos;
+                        got_pos = true;
+                    }
+                }
+                if (!got_pos) continue;
             }
-
-            if (!vec3_finite(pos)) continue;
-            if (!vec3_plausible(pos, OJBS_WORLD_LIMIT)) continue;
-            if (vec3_length(pos) < 100.0) continue;
             pos_ok++;
 
             if (coll_verbose && diag_ps < 3) {

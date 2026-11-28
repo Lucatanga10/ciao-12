@@ -470,11 +470,11 @@ static int run_live(const cli_options *options, const ue_offsets *off)
             }
         }
 
-        /* camera fallback: PCM zeros → read pawn position */
+        /* camera fallback: PCM zeros → read pawn position
+         * subnormals (~2e-203) display as -0 but != 0.0,
+         * so use length check instead of exact equality */
         if (chain_ok &&
-            camera.position.x == 0.0 &&
-            camera.position.y == 0.0 &&
-            camera.position.z == 0.0 &&
+            vec3_length(camera.position) < 1.0 &&
             pawn_pos_locked && real_pawn != 0) {
             uint64_t rc = 0;
             mem_read_ptr(&ctx.target,
@@ -541,11 +541,9 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                 cam_fb_diag++;
             }
         } else if (chain_ok && ftransform_locked &&
-            camera.position.x == 0.0 &&
-            camera.position.y == 0.0 &&
-            camera.position.z == 0.0) {
+            vec3_length(camera.position) < 1.0) {
             uint64_t pc_rc = 0;
-            mem_read_ptr(&ctx.target, controller + 0x100, &pc_rc);
+            mem_read_ptr(&ctx.target, controller + 0x1B0, &pc_rc);
             if (pc_rc != 0 && mem_ptr_plausible(pc_rc)) {
                 if (ftransform_is_float) {
                     float fxyz[3];
@@ -1618,23 +1616,17 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         rc_cand);
                     pawn_probe_done:;
                     if (pawn_pos_locked) {
-                        mutable_off.aactor_root_component
-                            = pawn_rc_off;
-                        mutable_off.has_aactor_root_component
-                            = true;
-                        mutable_off.uscene_relative_location
-                            = pawn_loc_off;
-                        mutable_off.has_uscene_relative_location
-                            = true;
-                        mutable_off.uscene_location_is_float
-                            = pawn_loc_float;
                         position_locked = true;
                         fprintf(stderr,
-                            "[dump] offsets synced: "
-                            "rc=0x%x loc=0x%x %s\n",
+                            "[dump] pawn pos found "
+                            "(rc=+0x%x loc=+0x%x %s) "
+                            "— SDK offsets preserved "
+                            "(rc=0x%x loc=0x%x)\n",
                             pawn_rc_off, pawn_loc_off,
                             pawn_loc_float
-                                ? "float" : "double");
+                                ? "float" : "double",
+                            mutable_off.aactor_root_component,
+                            mutable_off.uscene_relative_location);
                     }
                 }
 
@@ -2662,7 +2654,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                 if (actor == 0) continue;
                                 if (!mem_ptr_plausible(actor)) continue;
                                 if (!mem_read_ptr(&ctx.target,
-                                        actor + 0x100, &rc)) {
+                                        actor + 0x1B0, &rc)) {
                                     continue;
                                 }
                                 if (rc == 0
@@ -2699,7 +2691,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                 ftransform_is_float = ft_float;
                                 ftransform_locked = true;
                                 mutable_off.aactor_root_component
-                                    = 0x100;
+                                    = 0x1B0;
                                 mutable_off.has_aactor_root_component
                                     = true;
                                 mutable_off.uscene_relative_location
@@ -2710,7 +2702,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     = ft_float;
                                 position_locked = true;
                                 fprintf(stderr,
-                                    "[dump] LOCKED rc=+0x100 "
+                                    "[dump] LOCKED rc=+0x1B0 "
                                     "loc=RC+0x%x %s\n",
                                     ft_consensus,
                                     ft_float ? "float" : "double");
@@ -2728,7 +2720,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         bool pc_fl = false;
                         vec3 pc_pos;
                         mem_read_ptr(&ctx.target,
-                                     controller + 0x100, &pc_rc);
+                                     controller + 0x1B0, &pc_rc);
                         if (pc_rc != 0 && mem_ptr_plausible(pc_rc)
                             && chain_find_ftransform_in_rc(
                                    &ctx, pc_rc, 0xC00,
@@ -2777,7 +2769,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         if (a == 0 || !mem_ptr_plausible(a))
                             continue;
                         mem_read_ptr(&ctx.target,
-                            a + 0x100, &r);
+                            a + 0x1B0, &r);
                         ds_act[ds_cnt] = a;
                         ds_rc[ds_cnt] = (r != 0
                             && mem_ptr_plausible(r)) ? r : 0;
@@ -2969,15 +2961,15 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                 uint64_t tmp;
                                 tmp = 0;
                                 mem_read_ptr(&ctx.target,
-                                    cand + 0x100, &tmp);
-                                if (tmp != 0) {
-                                    rc = tmp; rc_off = 0x100;
+                                    cand + 0x1B0, &tmp);
+                                if (tmp != 0 && mem_ptr_plausible(tmp)) {
+                                    rc = tmp; rc_off = 0x1B0;
                                 } else {
                                     tmp = 0;
                                     mem_read_ptr(&ctx.target,
-                                        cand + 0x1B0, &tmp);
-                                    if (tmp != 0) {
-                                        rc = tmp; rc_off = 0x1B0;
+                                        cand + 0x100, &tmp);
+                                    if (tmp != 0 && mem_ptr_plausible(tmp)) {
+                                        rc = tmp; rc_off = 0x100;
                                     }
                                 }
                                 if (rc == 0) continue;
@@ -3140,17 +3132,17 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     uint32_t rc_off = 0;
                                     uint64_t tmp = 0;
                                     mem_read_ptr(&ctx.target,
-                                        cand + 0x100, &tmp);
-                                    if (tmp != 0) {
+                                        cand + 0x1B0, &tmp);
+                                    if (tmp != 0 && mem_ptr_plausible(tmp)) {
                                         rc = tmp;
-                                        rc_off = 0x100;
+                                        rc_off = 0x1B0;
                                     } else {
                                         tmp = 0;
                                         mem_read_ptr(&ctx.target,
-                                            cand + 0x1B0, &tmp);
-                                        if (tmp != 0) {
+                                            cand + 0x100, &tmp);
+                                        if (tmp != 0 && mem_ptr_plausible(tmp)) {
                                             rc = tmp;
-                                            rc_off = 0x1B0;
+                                            rc_off = 0x100;
                                         }
                                     }
                                     if (rc == 0) continue;
@@ -3326,9 +3318,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
 
             /* --- Scan 2: camera non-zero nel PCM --- */
             if (!camera_scanned &&
-                camera.position.x == 0.0 &&
-                camera.position.y == 0.0 &&
-                camera.position.z == 0.0) {
+                vec3_length(camera.position) < 1.0) {
                 uint64_t pcm = 0;
                 mem_read_ptr(&ctx.target,
                              controller + mutable_off.apc_player_camera_manager,
@@ -3599,20 +3589,18 @@ static int run_live(const cli_options *options, const ue_offsets *off)
             }
 
             /* --- Raccolta attori --- */
-            bool cam_at_origin =
-                camera.position.x == 0.0 &&
-                camera.position.y == 0.0 &&
-                camera.position.z == 0.0;
+            bool cam_at_origin = vec3_length(camera.position) < 1.0;
             double collect_dist = cam_at_origin
                 ? 1e9
                 : options->max_meters * 100.0;
 
-            if (guobj_found && pawn_pos_locked) {
+            if (guobj_found) {
                 actor_count = chain_collect_via_guobj(
                     &ctx, world, guobj_objects,
                     guobj_item_size,
-                    pawn_rc_off, pawn_loc_off,
-                    pawn_loc_float,
+                    mutable_off.aactor_root_component,
+                    mutable_off.uscene_relative_location,
+                    mutable_off.uscene_location_is_float,
                     real_pawn, camera.position,
                     collect_dist,
                     actors, OJBS_MAX_ACTORS,
@@ -3653,9 +3641,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
 
             /* last-resort camera: use first actor position */
             if (actor_count > 0 &&
-                camera.position.x == 0.0 &&
-                camera.position.y == 0.0 &&
-                camera.position.z == 0.0) {
+                vec3_length(camera.position) < 1.0) {
                 camera.position = actors[0].position;
                 camera.position.z += 500.0;
             }
