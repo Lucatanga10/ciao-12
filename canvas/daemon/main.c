@@ -334,6 +334,8 @@ static int run_live(const cli_options *options, const ue_offsets *off)
     uint32_t pawn_loc_off = 0;
     bool pawn_loc_float = false;
     bool pawn_pos_locked = false;
+    uint32_t ps_pos_offset = 0;
+    bool ps_pos_is_float = false;
     int cam_fb_diag = 0;
 
     memcpy(&mutable_off, off, sizeof(mutable_off));
@@ -679,6 +681,9 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     guobj_direct = false;
                     real_pawn = 0;
                     pawn_pos_locked = false;
+                    ps_pos_offset = 0;
+                    ps_pos_is_float = false;
+                    chain_set_ps_direct_offset(0, false);
                     cam_fb_diag = 0;
                 }
                 last_world = world;
@@ -2454,13 +2459,14 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         "[dump] --- GWorld value=0x%llx ---\n",
                         (unsigned long long)world);
 
-                /* --- Scan D: PlayerArray position scan --- */
+                /* --- Scan D: PlayerState diff-scan for position --- */
                 fprintf(stderr,
-                        "[dump] --- PlayerArray pos scan "
-                        "(w+0x270 -> +0x138) ---\n");
+                        "[dump] --- PS diff-scan "
+                        "(w+0x270 -> +0x138, 1.5s gap) ---\n");
                 {
                     uint64_t gs_obj = 0;
-                    mem_read_ptr(&ctx.target, world + 0x270, &gs_obj);
+                    mem_read_ptr(&ctx.target, world + 0x270,
+                                 &gs_obj);
                     fprintf(stderr, "[dump] GS=0x%llx\n",
                             (unsigned long long)gs_obj);
                     if (gs_obj != 0) {
@@ -2468,100 +2474,268 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         int32_t pa_num = 0;
                         chain_read_tarray(&ctx, gs_obj + 0x138,
                                           &pa_data, &pa_num);
-                        fprintf(stderr, "[dump] PA: data=0x%llx num=%d\n",
-                                (unsigned long long)pa_data, pa_num);
+                        fprintf(stderr,
+                                "[dump] PA: data=0x%llx num=%d\n",
+                                (unsigned long long)pa_data,
+                                pa_num);
+
+                        #define PSD_N 15
+                        #define PSD_SZ 0x1000
+                        static uint8_t psd1[PSD_N][PSD_SZ];
+                        static uint8_t psd2[PSD_N][PSD_SZ];
+                        uint64_t psd_addr[PSD_N];
+                        int psd_idx[PSD_N];
+                        int psd_cnt = 0;
                         int pi;
-                        int scan_lim = pa_num < 20 ? pa_num : 20;
-                        for (pi = 0; pi < scan_lim; ++pi) {
+
+                        /* stride check: count UObjects at stride 8 */
+                        int s8_ok = 0, s8_tot = 0;
+                        for (pi = 0; pi < pa_num
+                             && pi < 40; pi++) {
+                            uint64_t v = 0;
+                            mem_read_ptr(&ctx.target,
+                                pa_data + (uint64_t)pi * 8, &v);
+                            if (v != 0 && mem_ptr_plausible(v)) {
+                                s8_tot++;
+                                if (mem_looks_like_uobject(
+                                        &ctx.target, v))
+                                    s8_ok++;
+                            }
+                        }
+                        fprintf(stderr,
+                            "[dump] PA stride8: %d/%d UObj\n",
+                            s8_ok, s8_tot);
+
+                        /* collect valid PSes for diff */
+                        for (pi = 0; pi < pa_num
+                             && psd_cnt < PSD_N; pi++) {
                             uint64_t ps = 0;
                             if (!mem_read_ptr(&ctx.target,
-                                              pa_data + (uint64_t)pi * 8,
-                                              &ps)) {
+                                    pa_data + (uint64_t)pi * 8,
+                                    &ps))
                                 continue;
-                            }
-                            if (ps == 0) continue;
-                            /* check if UObject */
-                            bool is_uobj = mem_looks_like_uobject(
-                                               &ctx.target, ps);
-                            if (!is_uobj) {
-                                /* might be encrypted handle */
-                                if (pi < 5) {
-                                    uint64_t raw = 0;
-                                    mem_read_u64(&ctx.target,
-                                                 pa_data + (uint64_t)pi * 8,
-                                                 &raw);
-                                    fprintf(stderr,
-                                            "[dump] PA[%d] handle "
-                                            "0x%llx\n",
-                                            pi,
-                                            (unsigned long long)raw);
-                                }
+                            if (ps == 0
+                                || !mem_ptr_plausible(ps))
                                 continue;
-                            }
-                            /* bulk read 0x800 bytes */
-                            uint8_t ps_buf[0x800];
-                            if (!mem_read(&ctx.target, ps,
-                                          ps_buf, sizeof(ps_buf))) {
+                            if (!mem_looks_like_uobject(
+                                    &ctx.target, ps))
                                 continue;
-                            }
-                            int fhit = 0;
-                            int si;
-                            /* float triplets */
-                            for (si = 0; si + 12 <= 0x800
-                                 && fhit < 3; si += 4) {
-                                float fx, fy, fz;
-                                memcpy(&fx, ps_buf + si, 4);
-                                memcpy(&fy, ps_buf + si + 4, 4);
-                                memcpy(&fz, ps_buf + si + 8, 4);
-                                if (!isfinite(fx) || !isfinite(fy)
-                                    || !isfinite(fz)) {
+                            psd_addr[psd_cnt] = ps;
+                            psd_idx[psd_cnt] = pi;
+                            memset(psd1[psd_cnt], 0, PSD_SZ);
+                            mem_read(&ctx.target, ps,
+                                     psd1[psd_cnt], PSD_SZ);
+                            psd_cnt++;
+                        }
+
+                        fprintf(stderr,
+                            "[dump] PS snap1: %d valid,"
+                            " sleep 1.5s\n",
+                            psd_cnt);
+                        sleep_ns(1500000000L);
+
+                        for (pi = 0; pi < psd_cnt; pi++) {
+                            memset(psd2[pi], 0, PSD_SZ);
+                            mem_read(&ctx.target,
+                                     psd_addr[pi],
+                                     psd2[pi], PSD_SZ);
+                        }
+
+                        /* find changing position offsets */
+                        #define PSD_MAXC 64
+                        struct {
+                            uint32_t off;
+                            int votes;
+                            bool is_float;
+                        } psc[PSD_MAXC];
+                        int npc = 0;
+                        int ps_movers = 0;
+
+                        for (pi = 0; pi < psd_cnt; pi++) {
+                            uint32_t si;
+                            int hits = 0;
+                            /* doubles */
+                            for (si = 0x40;
+                                 si + 24 <= PSD_SZ
+                                 && hits < 5;
+                                 si += 8) {
+                                double a[3], b[3];
+                                memcpy(a, psd1[pi] + si, 24);
+                                memcpy(b, psd2[pi] + si, 24);
+                                if (a[0] == b[0]
+                                    && a[1] == b[1]
+                                    && a[2] == b[2])
                                     continue;
-                                }
-                                int nz = (fx != 0.0f) + (fy != 0.0f)
-                                       + (fz != 0.0f);
-                                if (nz < 2) continue;
-                                double mag = sqrt((double)fx*fx
-                                                + (double)fy*fy
-                                                + (double)fz*fz);
-                                if (mag > 1000.0 && mag < 1e7) {
-                                    fprintf(stderr,
-                                            "[dump] PA[%d]+0x%03x flt "
-                                            "(%.1f,%.1f,%.1f) m=%.0f\n",
-                                            pi, si, fx, fy, fz, mag);
-                                    fhit++;
-                                }
-                            }
-                            /* double triplets */
-                            for (si = 0; si + 24 <= 0x800
-                                 && fhit < 5; si += 8) {
-                                double dx, dy, dz;
-                                memcpy(&dx, ps_buf + si, 8);
-                                memcpy(&dy, ps_buf + si + 8, 8);
-                                memcpy(&dz, ps_buf + si + 16, 8);
-                                if (!isfinite(dx) || !isfinite(dy)
-                                    || !isfinite(dz)) {
+                                if (!isfinite(b[0])
+                                    || !isfinite(b[1])
+                                    || !isfinite(b[2]))
                                     continue;
-                                }
-                                int nz = (dx != 0.0) + (dy != 0.0)
-                                       + (dz != 0.0);
+                                double m = sqrt(
+                                    b[0]*b[0] + b[1]*b[1]
+                                    + b[2]*b[2]);
+                                if (m < 500.0 || m > 1e7)
+                                    continue;
+                                int nz = (fabs(b[0]) > 1.0)
+                                       + (fabs(b[1]) > 1.0)
+                                       + (fabs(b[2]) > 1.0);
                                 if (nz < 2) continue;
-                                double mag = sqrt(dx*dx + dy*dy
-                                                + dz*dz);
-                                if (mag > 1000.0 && mag < 1e7) {
-                                    fprintf(stderr,
-                                            "[dump] PA[%d]+0x%03x dbl "
-                                            "(%.1f,%.1f,%.1f) m=%.0f\n",
-                                            pi, si, dx, dy, dz, mag);
-                                    fhit++;
-                                }
-                            }
-                            if (fhit == 0 && pi < 5) {
                                 fprintf(stderr,
-                                        "[dump] PA[%d]=0x%llx "
-                                        "no-pos\n",
-                                        pi,
-                                        (unsigned long long)ps);
+                                    "[dump] PSD[%d/%d]+0x%03x"
+                                    " dbl MOVE "
+                                    "(%.0f,%.0f,%.0f)->"
+                                    "(%.0f,%.0f,%.0f)\n",
+                                    pi, psd_idx[pi], si,
+                                    a[0], a[1], a[2],
+                                    b[0], b[1], b[2]);
+                                hits++;
+                                int ci;
+                                bool fnd = false;
+                                for (ci = 0; ci < npc; ci++) {
+                                    if (psc[ci].off == si
+                                        && !psc[ci].is_float) {
+                                        psc[ci].votes++;
+                                        fnd = true;
+                                        break;
+                                    }
+                                }
+                                if (!fnd && npc < PSD_MAXC) {
+                                    psc[npc].off = si;
+                                    psc[npc].votes = 1;
+                                    psc[npc].is_float = false;
+                                    npc++;
+                                }
                             }
+                            /* floats */
+                            for (si = 0x40;
+                                 si + 12 <= PSD_SZ
+                                 && hits < 8;
+                                 si += 4) {
+                                float a[3], b[3];
+                                memcpy(a, psd1[pi] + si, 12);
+                                memcpy(b, psd2[pi] + si, 12);
+                                if (a[0] == b[0]
+                                    && a[1] == b[1]
+                                    && a[2] == b[2])
+                                    continue;
+                                if (!isfinite(b[0])
+                                    || !isfinite(b[1])
+                                    || !isfinite(b[2]))
+                                    continue;
+                                double m = sqrt(
+                                    (double)b[0]*b[0]
+                                    + (double)b[1]*b[1]
+                                    + (double)b[2]*b[2]);
+                                if (m < 500.0 || m > 1e7)
+                                    continue;
+                                int nz =
+                                    (fabsf(b[0]) > 1.0f)
+                                  + (fabsf(b[1]) > 1.0f)
+                                  + (fabsf(b[2]) > 1.0f);
+                                if (nz < 2) continue;
+                                fprintf(stderr,
+                                    "[dump] PSD[%d/%d]+0x%03x"
+                                    " flt MOVE "
+                                    "(%.0f,%.0f,%.0f)->"
+                                    "(%.0f,%.0f,%.0f)\n",
+                                    pi, psd_idx[pi], si,
+                                    a[0], a[1], a[2],
+                                    b[0], b[1], b[2]);
+                                hits++;
+                                int ci;
+                                bool fnd = false;
+                                for (ci = 0; ci < npc; ci++) {
+                                    if (psc[ci].off == si
+                                        && psc[ci].is_float) {
+                                        psc[ci].votes++;
+                                        fnd = true;
+                                        break;
+                                    }
+                                }
+                                if (!fnd && npc < PSD_MAXC) {
+                                    psc[npc].off = si;
+                                    psc[npc].votes = 1;
+                                    psc[npc].is_float = true;
+                                    npc++;
+                                }
+                            }
+                            if (hits > 0) ps_movers++;
+                            if (hits == 0 && pi < 5) {
+                                fprintf(stderr,
+                                    "[dump] PSD[%d/%d] "
+                                    "no movement\n",
+                                    pi, psd_idx[pi]);
+                            }
+                        }
+
+                        /* also dump static positions (nz>=1)
+                           for context */
+                        for (pi = 0; pi < psd_cnt
+                             && pi < 5; pi++) {
+                            uint32_t si;
+                            int sh = 0;
+                            for (si = 0x40;
+                                 si + 24 <= PSD_SZ
+                                 && sh < 3;
+                                 si += 8) {
+                                double d[3];
+                                memcpy(d, psd2[pi] + si, 24);
+                                if (!isfinite(d[0])
+                                    || !isfinite(d[1])
+                                    || !isfinite(d[2]))
+                                    continue;
+                                int nz = (d[0] != 0.0)
+                                       + (d[1] != 0.0)
+                                       + (d[2] != 0.0);
+                                if (nz < 1) continue;
+                                double m = sqrt(
+                                    d[0]*d[0] + d[1]*d[1]
+                                    + d[2]*d[2]);
+                                if (m > 500.0 && m < 1e7) {
+                                    fprintf(stderr,
+                                        "[dump] PS[%d]+0x%03x"
+                                        " dbl (%.1f,%.1f,"
+                                        "%.1f) m=%.0f\n",
+                                        psd_idx[pi], si,
+                                        d[0], d[1], d[2], m);
+                                    sh++;
+                                }
+                            }
+                        }
+
+                        /* pick best offset */
+                        uint32_t best_off = 0;
+                        int best_v = 0;
+                        bool best_fl = false;
+                        {
+                            int ci;
+                            for (ci = 0; ci < npc; ci++) {
+                                fprintf(stderr,
+                                    "[dump] PSD cand: "
+                                    "+0x%03x %s votes=%d\n",
+                                    psc[ci].off,
+                                    psc[ci].is_float
+                                        ? "flt" : "dbl",
+                                    psc[ci].votes);
+                                if (psc[ci].votes > best_v) {
+                                    best_v = psc[ci].votes;
+                                    best_off = psc[ci].off;
+                                    best_fl = psc[ci].is_float;
+                                }
+                            }
+                        }
+
+                        fprintf(stderr,
+                            "[dump] PSD result: %d movers,"
+                            " %d cands,"
+                            " best=+0x%03x %s (%d votes)\n",
+                            ps_movers, npc, best_off,
+                            best_fl ? "flt" : "dbl", best_v);
+
+                        if (best_v >= 2) {
+                            ps_pos_offset = best_off;
+                            ps_pos_is_float = best_fl;
+                            chain_set_ps_direct_offset(
+                                best_off, best_fl);
                         }
                     }
                 }
@@ -3306,15 +3480,16 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                 if (match_actors_avail && match_tarray_obj != 0) {
                     fprintf(stderr,
                         "[dump] --- Diff scan (1.5s gap) ---\n");
-                    #define DS_N 5
-                    #define DS_SZ 0x1000
-                    #define DS_RSZ 0xC00
+                    #define DS_N 20
+                    #define DS_SZ 0x600
+                    #define DS_RSZ 0x400
                     static uint8_t ds_a1[DS_N][DS_SZ];
                     static uint8_t ds_a2[DS_N][DS_SZ];
                     static uint8_t ds_r1[DS_N][DS_RSZ];
                     static uint8_t ds_r2[DS_N][DS_RSZ];
                     uint64_t ds_act[DS_N];
                     uint64_t ds_rc[DS_N];
+                    int ds_orig[DS_N];
                     int ds_cnt = 0;
 
                     uint64_t ds_data = 0;
@@ -3323,14 +3498,16 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         match_tarray_obj + 0x140,
                         &ds_data, &ds_num);
 
-                    int ds_idx[] = {20, 40, 60, 80, 100};
+                    /* spread across the whole array */
+                    int ds_step = ds_num > DS_N
+                        ? ds_num / DS_N : 1;
                     int ds_i;
-                    for (ds_i = 0; ds_i < 5; ds_i++) {
+                    for (ds_i = 0; ds_i < ds_num
+                         && ds_cnt < DS_N; ds_i += ds_step) {
                         uint64_t a = 0;
                         uint64_t r = 0;
-                        if (ds_idx[ds_i] >= ds_num) continue;
                         mem_read_ptr(&ctx.target,
-                            ds_data + (uint64_t)ds_idx[ds_i] * 8,
+                            ds_data + (uint64_t)ds_i * 8,
                             &a);
                         if (a == 0 || !mem_ptr_plausible(a))
                             continue;
@@ -3342,6 +3519,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                 a + 0x100, &r);
                         }
                         ds_act[ds_cnt] = a;
+                        ds_orig[ds_cnt] = ds_i;
                         ds_rc[ds_cnt] = (r != 0
                             && mem_ptr_plausible(r)) ? r : 0;
                         memset(ds_a1[ds_cnt], 0, DS_SZ);
@@ -3352,16 +3530,16 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                             mem_read(&ctx.target, r,
                                 ds_r1[ds_cnt], DS_RSZ);
                         }
-                        fprintf(stderr,
-                            "[dump] DS[%d] a=0x%llx rc=%s\n",
-                            ds_idx[ds_i],
-                            (unsigned long long)a,
-                            ds_rc[ds_cnt] ? "yes" : "no");
                         ds_cnt++;
                     }
+                    fprintf(stderr,
+                        "[dump] DS: %d/%d actors sampled"
+                        " (step=%d)\n",
+                        ds_cnt, ds_num, ds_step);
 
                     fprintf(stderr,
-                        "[dump] snap1 %d actors, sleep 1.5s\n",
+                        "[dump] snap1 %d actors,"
+                        " sleep 1.5s\n",
                         ds_cnt);
                     sleep_ns(1500000000L);
 
@@ -3379,15 +3557,14 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                             }
                         }
 
+                        int ds_movers = 0;
                         for (di = 0; di < ds_cnt; di++) {
                             int hits = 0;
                             uint32_t doff;
-                            fprintf(stderr,
-                                "[dump] DS act 0x%llx:\n",
-                                (unsigned long long)ds_act[di]);
 
                             for (doff = 0;
-                                 doff + 8 <= DS_SZ && hits < 20;
+                                 doff + 8 <= DS_SZ
+                                 && hits < 10;
                                  doff += 8) {
                                 double v1, v2;
                                 memcpy(&v1,
@@ -3396,19 +3573,28 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     ds_a2[di] + doff, 8);
                                 if (v1 == v2) continue;
                                 if (!isfinite(v1)
-                                    || !isfinite(v2)) continue;
+                                    || !isfinite(v2))
+                                    continue;
                                 double av = fabs(v2);
-                                if (av > 500.0 && av < 2e7) {
+                                if (av > 50.0
+                                    && av < 2e7) {
+                                    if (hits == 0) {
+                                        fprintf(stderr,
+                                            "[dump] DS[%d]"
+                                            " MOVE act:\n",
+                                            ds_orig[di]);
+                                    }
                                     fprintf(stderr,
-                                        "[dump]  +0x%03x d:"
-                                        " %.1f->%.1f\n",
+                                        "[dump]  +0x%03x"
+                                        " d: %.1f->%.1f\n",
                                         doff, v1, v2);
                                     hits++;
                                 }
                             }
 
                             for (doff = 0;
-                                 doff + 4 <= DS_SZ && hits < 30;
+                                 doff + 4 <= DS_SZ
+                                 && hits < 15;
                                  doff += 4) {
                                 float f1, f2;
                                 memcpy(&f1,
@@ -3417,83 +3603,74 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     ds_a2[di] + doff, 4);
                                 if (f1 == f2) continue;
                                 if (!isfinite(f1)
-                                    || !isfinite(f2)) continue;
-                                double af = fabs((double)f2);
-                                if (af > 500.0 && af < 2e7) {
+                                    || !isfinite(f2))
+                                    continue;
+                                double af =
+                                    fabs((double)f2);
+                                if (af > 50.0
+                                    && af < 2e7) {
+                                    if (hits == 0) {
+                                        fprintf(stderr,
+                                            "[dump] DS[%d]"
+                                            " MOVE act:\n",
+                                            ds_orig[di]);
+                                    }
                                     fprintf(stderr,
-                                        "[dump]  +0x%03x f:"
-                                        " %.1f->%.1f\n",
+                                        "[dump]  +0x%03x"
+                                        " f: %.1f->%.1f\n",
                                         doff, f1, f2);
                                     hits++;
                                 }
                             }
 
-                            if (hits == 0) {
-                                fprintf(stderr,
-                                    "[dump]  act: no changes\n");
-                            }
-
                             if (ds_rc[di]) {
                                 int rh = 0;
-                                fprintf(stderr,
-                                    "[dump] DS rc 0x%llx:\n",
-                                    (unsigned long long)
-                                    ds_rc[di]);
                                 for (doff = 0;
                                      doff + 8 <= DS_RSZ
-                                     && rh < 20;
+                                     && rh < 10;
                                      doff += 8) {
                                     double v1, v2;
                                     memcpy(&v1,
-                                        ds_r1[di] + doff, 8);
+                                        ds_r1[di] + doff,
+                                        8);
                                     memcpy(&v2,
-                                        ds_r2[di] + doff, 8);
+                                        ds_r2[di] + doff,
+                                        8);
                                     if (v1 == v2) continue;
                                     if (!isfinite(v1)
                                         || !isfinite(v2))
                                         continue;
                                     double av = fabs(v2);
-                                    if (av > 50.0 && av < 2e7) {
+                                    if (av > 50.0
+                                        && av < 2e7) {
+                                        if (rh == 0) {
+                                            fprintf(stderr,
+                                                "[dump]"
+                                                " DS[%d]"
+                                                " MOVE"
+                                                " rc:\n",
+                                                ds_orig
+                                                    [di]);
+                                        }
                                         fprintf(stderr,
                                             "[dump]  RC+"
                                             "0x%03x d:"
-                                            " %.1f->%.1f\n",
-                                            doff, v1, v2);
+                                            " %.1f->%.1f"
+                                            "\n",
+                                            doff,
+                                            v1, v2);
                                         rh++;
+                                        hits++;
                                     }
-                                }
-                                for (doff = 0;
-                                     doff + 4 <= DS_RSZ
-                                     && rh < 30;
-                                     doff += 4) {
-                                    float f1, f2;
-                                    memcpy(&f1,
-                                        ds_r1[di] + doff, 4);
-                                    memcpy(&f2,
-                                        ds_r2[di] + doff, 4);
-                                    if (f1 == f2) continue;
-                                    if (!isfinite(f1)
-                                        || !isfinite(f2))
-                                        continue;
-                                    double af =
-                                        fabs((double)f2);
-                                    if (af > 50.0
-                                        && af < 2e7) {
-                                        fprintf(stderr,
-                                            "[dump]  RC+"
-                                            "0x%03x f:"
-                                            " %.1f->%.1f\n",
-                                            doff, f1, f2);
-                                        rh++;
-                                    }
-                                }
-                                if (rh == 0) {
-                                    fprintf(stderr,
-                                        "[dump]  rc:"
-                                        " no changes\n");
                                 }
                             }
+
+                            if (hits > 0) ds_movers++;
                         }
+                        fprintf(stderr,
+                            "[dump] DS summary: %d/%d"
+                            " actors moved\n",
+                            ds_movers, ds_cnt);
                     }
                 }
 

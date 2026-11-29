@@ -1905,6 +1905,19 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
 /* PlayerArray collection: raw pawn pointers, strict position only    */
 /* ------------------------------------------------------------------ */
 
+static uint32_t s_ps_direct_off = 0;
+static bool s_ps_direct_float = false;
+
+void chain_set_ps_direct_offset(uint32_t off, bool is_float)
+{
+    s_ps_direct_off = off;
+    s_ps_direct_float = is_float;
+    if (off != 0) {
+        fprintf(stderr, "[pa] PS direct offset set: +0x%x %s\n",
+                off, is_float ? "float" : "double");
+    }
+}
+
 static bool pawn_position_strict(const chain_ctx *ctx, uint64_t actor,
                                  vec3 *out)
 {
@@ -2088,6 +2101,58 @@ int chain_collect_via_playerarray(const chain_ctx *ctx,
                 }
                 got = 1;
                 break;
+            }
+        }
+
+        /* last resort: read position directly from PS data */
+        if (!got && s_ps_direct_off != 0) {
+            vec3 pos;
+            bool ok = false;
+            if (s_ps_direct_float) {
+                float f[3];
+                if (mem_read(&ctx->target,
+                             ps + s_ps_direct_off, f, 12)) {
+                    pos = vec3_make((double)f[0],
+                                   (double)f[1],
+                                   (double)f[2]);
+                    ok = true;
+                }
+            } else {
+                double d[3];
+                if (mem_read(&ctx->target,
+                             ps + s_ps_direct_off, d, 24)) {
+                    pos = vec3_make(d[0], d[1], d[2]);
+                    ok = true;
+                }
+            }
+            if (ok && vec3_finite(pos)
+                && vec3_plausible(pos, OJBS_WORLD_LIMIT)
+                && vec3_length(pos) >= 100.0) {
+                int nz = (fabs(pos.x) > 1.0)
+                       + (fabs(pos.y) > 1.0)
+                       + (fabs(pos.z) > 1.0);
+                if (nz >= 2) {
+                    int dup = 0;
+                    int j;
+                    for (j = 0; j < count; j++) {
+                        if (out[j].actor == ps) {
+                            dup = 1; break;
+                        }
+                    }
+                    if (!dup) {
+                        double dist = vec3_length(
+                            vec3_sub(pos, camera_position));
+                        if (max_distance <= 0
+                            || dist <= max_distance) {
+                            out[count].actor = ps;
+                            out[count].position = pos;
+                            out[count].distance = dist;
+                            count++;
+                        }
+                    }
+                    scan_hit++;
+                    got = 1;
+                }
             }
         }
     }

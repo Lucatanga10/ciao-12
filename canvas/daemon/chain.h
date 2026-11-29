@@ -184,4 +184,10 @@ int chain_collect_via_playerarray(const chain_ctx *ctx,
                                   double max_distance,
                                   chain_actor *out, int capacity);
 
+/*
+ * Imposta l'offset per leggere la posizione direttamente dal PlayerState,
+ * senza passare dal pawn. Scoperto dal diff-scan nella diagnostica.
+ */
+void chain_set_ps_direct_offset(uint32_t off, bool is_float);
+
 #endif /* OJBS_CHAIN_H */
