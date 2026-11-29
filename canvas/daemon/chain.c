@@ -312,7 +312,24 @@ bool chain_actor_position(const chain_ctx *ctx, uint64_t actor, vec3 *out)
         root = 0;
     }
 
-    /* primary: RelativeLocation from RootComponent */
+    /* primary: ComponentToWorld.Translation at RC+0x110 (3 doubles)
+     * Derived: ComponentToWorld is FTransform at RC+0xF0 (native, not UPROPERTY),
+     * ends at 0x140 where RelativeLocation starts. Translation = +0x20 into
+     * the FTransform = RC+0x110. Gives absolute world position. */
+    if (root != 0) {
+        double ctw[3];
+        if (mem_read(&ctx->target, root + 0x110, ctw, sizeof(ctw))) {
+            vec3 p = vec3_make(ctw[0], ctw[1], ctw[2]);
+            if (vec3_finite(p) && vec3_plausible(p, OJBS_WORLD_LIMIT)
+                && vec3_length(p) >= 100.0
+                && fabs(p.x) > 1.0 && fabs(p.y) > 1.0) {
+                *out = p;
+                return true;
+            }
+        }
+    }
+
+    /* fallback: RelativeLocation from RootComponent */
     if (root != 0 && ctx->off->has_uscene_relative_location) {
         if (ctx->off->uscene_location_is_float) {
             float raw[3];
@@ -347,25 +364,24 @@ bool chain_actor_position(const chain_ctx *ctx, uint64_t actor, vec3 *out)
         }
     }
 
-    /* fallback: try alternate RC offsets (0x100, 0x1B0) for FTransform */
+    /* fallback: FRepMovement.Location scan (actor+0xD0, 0x88 bytes)
+     * SDK: ReplicatedMovement at actor+0xD0, size 0x88, contains
+     * FVector Location somewhere within. Scan for 3 consecutive
+     * plausible doubles. */
     {
-        static const uint32_t alt_rc[] = { 0x100, 0x1B0 };
-        int ai;
-        for (ai = 0; ai < 2; ++ai) {
-            if (alt_rc[ai] == cfg_rc) continue;
-            uint64_t alt_root = 0;
-            if (!resolve_ptr_or_handle(ctx,
-                    actor + alt_rc[ai], &alt_root))
-                continue;
-            if (alt_root == 0 || !mem_ptr_plausible(alt_root))
-                continue;
-            uint32_t ft_off;
-            bool ft_fl;
-            vec3 ft_pos;
-            if (chain_find_ftransform_in_rc(ctx, alt_root, 0xC00,
-                    &ft_off, &ft_fl, &ft_pos)) {
-                *out = ft_pos;
-                return true;
+        uint8_t rm_buf[0x88];
+        if (mem_read(&ctx->target, actor + 0xD0, rm_buf, 0x88)) {
+            uint32_t off;
+            for (off = 0; off + 24 <= 0x88; off += 8) {
+                double d[3];
+                memcpy(d, rm_buf + off, 24);
+                vec3 p = vec3_make(d[0], d[1], d[2]);
+                if (vec3_finite(p) && vec3_plausible(p, OJBS_WORLD_LIMIT)
+                    && vec3_length(p) >= 500.0
+                    && fabs(p.x) > 1.0 && fabs(p.y) > 1.0) {
+                    *out = p;
+                    return true;
+                }
             }
         }
     }
