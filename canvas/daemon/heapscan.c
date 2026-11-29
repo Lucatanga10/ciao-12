@@ -1,9 +1,9 @@
 /*
- * ojbs heapscan v6 — actor list probe
+ * ojbs heapscan v6c — actor list probe (vtable diversity)
  *
  * Discovers PersistentLevel actor array from UWorld,
- * groups actors by vtable class, probes each class
- * for position data via sub-object (RootComponent) chain,
+ * scores TArray candidates by vtable class diversity,
+ * probes each class for position data via sub-object chain,
  * diffs for movement to identify player pawns.
  *
  * Build: aarch64-linux-gnu-gcc -static -O2 -std=c11 heapscan.c -lm -o heapscan
@@ -142,7 +142,7 @@ typedef struct { uint64_t vt; int count; int first; } grp_t;
 /* ========== main ========== */
 int main(void)
 {
-    fprintf(stderr,"=== ojbs heapscan v6 — actor list ===\n\n");
+    fprintf(stderr,"=== ojbs heapscan v6c — vtable diversity ===\n\n");
     fprintf(stderr,"DEVI ESSERE IN PARTITA e MUOVERTI TANTO!\n");
     fprintf(stderr,"Corri, salta, gira la visuale — NON stare fermo!\n");
     fprintf(stderr,"Lo scanner parte tra %d secondi...\n\n",DELAY_SEC);
@@ -160,7 +160,7 @@ int main(void)
 
     g_det=fopen(DETAIL_PATH,"w");
     if(!g_det){fprintf(stderr,"[!] no file\n");return 1;}
-    fprintf(g_det,"=== heapscan v6 actor list ===\nPID:%d\n\n",g_pid);
+    fprintf(g_det,"=== heapscan v6c vtable diversity ===\nPID:%d\n\n",g_pid);
 
     /* ---- chain walk ---- */
     uint64_t world=0; rp(mb+GWORLD_RVA,&world);
@@ -291,6 +291,66 @@ int main(void)
         fprintf(stderr,"[!] actor array non trovato — dettagli nel file\n");
         fprintf(g_det,"\n[!] no actor array found after M1+M2+survey\n");
         fclose(g_det); return 1;
+    }
+
+    /* ---- re-score ALL TArrays in PL by vtable diversity ---- */
+    fprintf(stderr,"Scoring TArrays by vtable diversity...\n");
+    fprintf(g_det,"\n--- TARRAY DIVERSITY SCORING ---\n");
+    {
+        typedef struct { int off; uint64_t data; uint32_t cnt; int valid; int unique; } tc_t;
+        tc_t tc[50]; int ntc=0;
+
+        for(int ao=0;ao+16<=0x600&&ntc<50;ao+=8){
+            uint64_t dptr; uint32_t cnt,cap;
+            memcpy(&dptr,best_pl_buf+ao,8);
+            memcpy(&cnt,best_pl_buf+ao+8,4);
+            memcpy(&cap,best_pl_buf+ao+12,4);
+            if(!pp(dptr)||cnt<10||cnt>50000||cap<cnt||cap>100000) continue;
+
+            uint64_t elems[5];
+            if(!mr(dptr,elems,40)) continue;
+            int ve=0;
+            for(int j=0;j<5;j++) if(pp(elems[j])) ve++;
+            if(ve<3) continue;
+
+            int sn=cnt>200?200:(int)cnt;
+            uint64_t *sp=calloc(sn,8);
+            if(!mr(dptr,sp,sn*8)){free(sp);continue;}
+
+            int nv=0;
+            uint64_t uv[100]; int nuv=0;
+            for(int i=0;i<sn;i++){
+                if(!pp(sp[i])) continue;
+                uint64_t vt=0;
+                if(!rp(sp[i],&vt)||!in_mp(vt,mpage,nmp)) continue;
+                nv++;
+                bool dup=false;
+                for(int v=0;v<nuv;v++) if(uv[v]==vt){dup=true;break;}
+                if(!dup&&nuv<100) uv[nuv++]=vt;
+            }
+            free(sp);
+
+            if(nv>=3){
+                tc[ntc++]=(tc_t){ao,dptr,cnt,nv,nuv};
+                fprintf(g_det,"  PL+0x%x: cnt=%u valid=%d unique_vt=%d\n",ao,cnt,nv,nuv);
+                fprintf(stderr,"  PL+0x%x: cnt=%u valid=%d unique_vt=%d\n",ao,cnt,nv,nuv);
+            }
+        }
+
+        if(ntc>0){
+            int bi=0;
+            for(int i=1;i<ntc;i++){
+                if(tc[i].unique>tc[bi].unique||
+                   (tc[i].unique==tc[bi].unique&&tc[i].valid>tc[bi].valid))
+                    bi=i;
+            }
+            best_arr_off=tc[bi].off;
+            best_arr_cnt=tc[bi].cnt;
+            fprintf(stderr,"Selected: PL+0x%x cnt=%u (%d valid, %d unique vtables)\n",
+                    best_arr_off,best_arr_cnt,tc[bi].valid,tc[bi].unique);
+            fprintf(g_det,"SELECTED: PL+0x%x cnt=%u valid=%d unique=%d\n\n",
+                    best_arr_off,best_arr_cnt,tc[bi].valid,tc[bi].unique);
+        }
     }
 
     uint64_t arr_data;
@@ -536,9 +596,6 @@ int main(void)
     fprintf(stderr,"Groups with positions: %d\n",groups_with_pos);
     fprintf(stderr,"MOVERS: %d\n",movers);
     fprintf(stderr,"Yaw delta: %.1f\n",fabsf(yaw1-yaw0));
-    if(fabsf(yaw1-yaw0)<0.5)
-        fprintf(stderr,"\n[!] YAW NON CAMBIATO — non ti stavi muovendo!\n"
-                "[!] Riprova MENTRE CORRI in partita!\n");
     fprintf(stderr,"=============================\n");
     fprintf(stderr,"Dettagli: %s\n",DETAIL_PATH);
     fprintf(stderr,"Per mandare:\n");
