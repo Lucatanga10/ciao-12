@@ -481,6 +481,9 @@ static int run_live(const cli_options *options, const ue_offsets *off)
             bool cam_got = false;
             uint64_t rc = 0;
             mem_read_u64(&ctx.target, real_pawn + 0x1B0, &rc);
+            if (rc == 0 || !mem_ptr_plausible(rc)) {
+                mem_read_u64(&ctx.target, real_pawn + 0x100, &rc);
+            }
             if (rc != 0 && mem_ptr_plausible(rc)) {
                 /* try 1: ComponentToWorld.Translation RC+0x110 */
                 double ctw[3];
@@ -2977,35 +2980,22 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     } else
                                         continue;
                                 }
-                                /* SDK: RootComponent at actor+0x1B0
-                                 * (NOT +0x100, that is FRepMovement) */
+                                /* try RC at +0x1B0 (Win SDK),
+                                 * fallback +0x100 (Android empirical) */
                                 {
-                                    uint64_t rc_raw = 0;
-                                    mem_read_u64(&ctx.target,
-                                        actor + 0x1B0, &rc_raw);
-                                    if (rc_raw != 0
-                                        && mem_ptr_plausible(rc_raw)) {
-                                        rc = rc_raw;
-                                    } else if (guobj_found
-                                        && rc_raw != 0) {
-                                        uint32_t rl =
-                                            (uint32_t)(rc_raw
-                                                & 0xFFFFFFFF);
-                                        uint32_t rh =
-                                            (uint32_t)(rc_raw >> 32);
-                                        if (rl >= 2
-                                            && rl <= 500000
-                                            && rh == rl) {
-                                            uint64_t rr = 0;
-                                            if (chain_resolve_fobjectptr(
-                                                    &ctx,
-                                                    guobj_objects,
-                                                    guobj_item_size,
-                                                    rc_raw, &rr,
-                                                    guobj_direct)
-                                                && rr != 0
-                                                && mem_ptr_plausible(rr))
-                                                rc = rr;
+                                    static const uint32_t rc_try[] =
+                                        {0x1B0, 0x100};
+                                    int ri;
+                                    for (ri = 0; ri < 2 && rc == 0;
+                                         ri++) {
+                                        uint64_t rc_raw = 0;
+                                        mem_read_u64(&ctx.target,
+                                            actor + rc_try[ri],
+                                            &rc_raw);
+                                        if (rc_raw != 0
+                                            && mem_ptr_plausible(
+                                                rc_raw)) {
+                                            rc = rc_raw;
                                         }
                                     }
                                 }
@@ -3081,9 +3071,14 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                         || !mem_ptr_plausible(sa))
                                         continue;
                                     uint64_t sr = 0;
-                                    if (!mem_read_ptr(&ctx.target,
-                                            sa + 0x1B0, &sr))
-                                        continue;
+                                    mem_read_ptr(&ctx.target,
+                                        sa + 0x1B0, &sr);
+                                    if (sr == 0
+                                        || !mem_ptr_plausible(sr)) {
+                                        sr = 0;
+                                        mem_read_ptr(&ctx.target,
+                                            sa + 0x100, &sr);
+                                    }
                                     if (sr == 0
                                         || !mem_ptr_plausible(sr))
                                         continue;
@@ -3341,6 +3336,11 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                             continue;
                         mem_read_ptr(&ctx.target,
                             a + 0x1B0, &r);
+                        if (r == 0 || !mem_ptr_plausible(r)) {
+                            r = 0;
+                            mem_read_ptr(&ctx.target,
+                                a + 0x100, &r);
+                        }
                         ds_act[ds_cnt] = a;
                         ds_rc[ds_cnt] = (r != 0
                             && mem_ptr_plausible(r)) ? r : 0;
@@ -3526,7 +3526,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                 if (!mem_looks_like_uobject(
                                         &ctx.target, cand))
                                     continue;
-                                /* SDK: RC at actor+0x1B0 */
+                                /* try RC at +0x1B0 then +0x100 */
                                 uint64_t rc = 0;
                                 uint32_t rc_off = 0;
                                 uint64_t tmp;
@@ -3535,6 +3535,13 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     cand + 0x1B0, &tmp);
                                 if (tmp != 0 && mem_ptr_plausible(tmp)) {
                                     rc = tmp; rc_off = 0x1B0;
+                                } else {
+                                    tmp = 0;
+                                    mem_read_ptr(&ctx.target,
+                                        cand + 0x100, &tmp);
+                                    if (tmp != 0 && mem_ptr_plausible(tmp)) {
+                                        rc = tmp; rc_off = 0x100;
+                                    }
                                 }
                                 if (rc == 0) continue;
                                 /* scan RC for position doubles
@@ -3700,6 +3707,14 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     if (tmp != 0 && mem_ptr_plausible(tmp)) {
                                         rc = tmp;
                                         rc_off = 0x1B0;
+                                    } else {
+                                        tmp = 0;
+                                        mem_read_ptr(&ctx.target,
+                                            cand + 0x100, &tmp);
+                                        if (tmp != 0 && mem_ptr_plausible(tmp)) {
+                                            rc = tmp;
+                                            rc_off = 0x100;
+                                        }
                                     }
                                     if (rc == 0) continue;
                                     static const uint32_t

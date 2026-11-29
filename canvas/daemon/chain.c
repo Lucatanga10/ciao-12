@@ -312,6 +312,20 @@ bool chain_actor_position(const chain_ctx *ctx, uint64_t actor, vec3 *out)
         root = 0;
     }
 
+    /* Android RC fallback: Windows SDK says 0x1B0 but Android shipping
+     * build strips editor-only props, shifting offsets. Empirical data
+     * shows match actors have valid UObject ptrs at +0x100. Try both. */
+    if (root == 0 && cfg_rc != 0x100) {
+        if (!resolve_ptr_or_handle(ctx, actor + 0x100, &root)) {
+            root = 0;
+        }
+    }
+    if (root == 0 && cfg_rc != 0x130 && cfg_rc != 0x100) {
+        if (!resolve_ptr_or_handle(ctx, actor + 0x130, &root)) {
+            root = 0;
+        }
+    }
+
     /* primary: ComponentToWorld.Translation at RC+0x110 (3 doubles)
      * Derived: ComponentToWorld is FTransform at RC+0xF0 (native, not UPROPERTY),
      * ends at 0x140 where RelativeLocation starts. Translation = +0x20 into
