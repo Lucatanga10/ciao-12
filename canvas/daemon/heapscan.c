@@ -46,17 +46,36 @@ static bool pp(uint64_t p) {
 typedef struct { uint64_t s, e; } reg_t;
 static reg_t *g_mp; static int g_nmp;
 
-static pid_t find_pid(const char *nm) {
+static bool pid_has_module(pid_t pid, const char *mod) {
+    char p[64]; snprintf(p,sizeof(p),"/proc/%d/maps",pid);
+    FILE *f=fopen(p,"r"); if(!f) return false;
+    char l[512]; bool found=false;
+    while(fgets(l,sizeof(l),f)){
+        if(strstr(l,mod)){found=true;break;}
+    }
+    fclose(f); return found;
+}
+
+static pid_t find_pid(const char *nm, const char *mod) {
     DIR *d=opendir("/proc"); if(!d) return 0;
-    struct dirent *e; pid_t f=0;
+    struct dirent *e;
+    pid_t candidates[20]; int nc=0;
     while((e=readdir(d))!=NULL) {
         if(e->d_name[0]<'0'||e->d_name[0]>'9') continue;
         char p[300]; snprintf(p,sizeof(p),"/proc/%s/cmdline",e->d_name);
         FILE *fp=fopen(p,"r"); if(!fp) continue;
         char c[256]={0}; size_t nr=fread(c,1,255,fp); (void)nr; fclose(fp);
-        if(strstr(c,nm)){f=(pid_t)atoi(e->d_name);break;}
+        if(strstr(c,nm)&&nc<20) candidates[nc++]=(pid_t)atoi(e->d_name);
     }
-    closedir(d); return f;
+    closedir(d);
+    fprintf(stderr,"  Found %d processes matching '%s'\n",nc,nm);
+    for(int i=0;i<nc;i++){
+        fprintf(stderr,"    PID %d: %s %s\n",candidates[i],mod,
+                pid_has_module(candidates[i],mod)?"YES":"no");
+        if(pid_has_module(candidates[i],mod)) return candidates[i];
+    }
+    if(nc>0) return candidates[0];
+    return 0;
 }
 
 static bool find_module(const char *nm, uint64_t *base, uint64_t *sz) {
@@ -328,8 +347,9 @@ int main(void) {
     for(int s=DELAY_SEC;s>0;s--){fprintf(stderr,"\r  %d...  ",s);fflush(stderr);sleep(1);}
     fprintf(stderr,"\r  VIA!    \n\n");
 
-    g_pid=find_pid("com.epicgames.fortnite");
+    g_pid=find_pid("com.epicgames.fortnite",MODULE_NAME);
     if(!g_pid){fprintf(stderr,"[!] Fortnite non trovato\n");return 1;}
+    fprintf(stderr,"Using PID: %d\n",g_pid);
 
     uint64_t mb=0,msz=0;
     if(!find_module(MODULE_NAME,&mb,&msz)){fprintf(stderr,"[!] modulo non trovato\n");return 1;}
