@@ -304,19 +304,16 @@ bool chain_actor_position(const chain_ctx *ctx, uint64_t actor, vec3 *out)
     if (ctx == NULL || ctx->off == NULL || out == NULL) {
         return false;
     }
-    if (!ctx->off->has_aactor_root_component ||
-        !ctx->off->has_uscene_relative_location) {
-        return false;
-    }
 
-    if (!resolve_ptr_or_handle(ctx,
-                              actor + ctx->off->aactor_root_component,
-                              &root)) {
+    uint32_t cfg_rc = ctx->off->has_aactor_root_component
+                    ? ctx->off->aactor_root_component : 0x1B0;
+
+    if (!resolve_ptr_or_handle(ctx, actor + cfg_rc, &root)) {
         root = 0;
     }
 
     /* primary: RelativeLocation from RootComponent */
-    if (root != 0) {
+    if (root != 0 && ctx->off->has_uscene_relative_location) {
         if (ctx->off->uscene_location_is_float) {
             float raw[3];
             if (mem_read(&ctx->target,
@@ -338,20 +335,7 @@ bool chain_actor_position(const chain_ctx *ctx, uint64_t actor, vec3 *out)
         }
     }
 
-    /* fallback: FRepMovement.Location at actor+0x100 (3 doubles) */
-    {
-        double rm[3];
-        if (mem_read(&ctx->target, actor + 0x100, rm, 24)) {
-            vec3 p = vec3_make(rm[0], rm[1], rm[2]);
-            if (vec3_finite(p) && vec3_plausible(p, OJBS_WORLD_LIMIT)
-                && vec3_length(p) >= 100.0) {
-                *out = p;
-                return true;
-            }
-        }
-    }
-
-    /* fallback: ComponentToWorld via FTransform scan in RC */
+    /* fallback: ComponentToWorld via FTransform scan in primary RC */
     if (root != 0 && mem_ptr_plausible(root)) {
         uint32_t ft_off;
         bool ft_fl;
@@ -360,6 +344,29 @@ bool chain_actor_position(const chain_ctx *ctx, uint64_t actor, vec3 *out)
                 &ft_off, &ft_fl, &ft_pos)) {
             *out = ft_pos;
             return true;
+        }
+    }
+
+    /* fallback: try alternate RC offsets (0x100, 0x1B0) for FTransform */
+    {
+        static const uint32_t alt_rc[] = { 0x100, 0x1B0 };
+        int ai;
+        for (ai = 0; ai < 2; ++ai) {
+            if (alt_rc[ai] == cfg_rc) continue;
+            uint64_t alt_root = 0;
+            if (!resolve_ptr_or_handle(ctx,
+                    actor + alt_rc[ai], &alt_root))
+                continue;
+            if (alt_root == 0 || !mem_ptr_plausible(alt_root))
+                continue;
+            uint32_t ft_off;
+            bool ft_fl;
+            vec3 ft_pos;
+            if (chain_find_ftransform_in_rc(ctx, alt_root, 0xC00,
+                    &ft_off, &ft_fl, &ft_pos)) {
+                *out = ft_pos;
+                return true;
+            }
         }
     }
 

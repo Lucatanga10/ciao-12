@@ -1675,24 +1675,15 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         rc_cand);
                     pawn_probe_done:;
                     if (pawn_pos_locked) {
-                        position_locked = true;
                         fprintf(stderr,
-                            "[dump] pawn pos found "
+                            "[dump] pawn pos candidate "
                             "(rc=+0x%x loc=+0x%x %s) "
-                            "— overriding SDK offsets "
-                            "(was rc=0x%x loc=0x%x)\n",
+                            "— NOT overriding global "
+                            "offsets (pawn-specific, "
+                            "unreliable across actors)\n",
                             pawn_rc_off, pawn_loc_off,
                             pawn_loc_float
-                                ? "float" : "double",
-                            mutable_off.aactor_root_component,
-                            mutable_off.uscene_relative_location);
-                        mutable_off.aactor_root_component
-                            = pawn_rc_off;
-                        mutable_off.uscene_relative_location
-                            = pawn_loc_off;
-                        mutable_off.uscene_location_is_float
-                            = pawn_loc_float;
-
+                                ? "float" : "double");
                     }
                 }
 
@@ -2928,16 +2919,63 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                 uint32_t t_off = 0;
                                 bool t_float = false;
                                 vec3 t_pos;
-                                if (!mem_read_ptr(&ctx.target,
+                                if (!mem_read_u64(&ctx.target,
                                         ma_data + (uint64_t)mi * 8,
                                         &actor)) {
                                     continue;
                                 }
                                 if (actor == 0) continue;
-                                if (!mem_ptr_plausible(actor)) continue;
-                                if (!mem_read_ptr(&ctx.target,
-                                        actor + 0x100, &rc)) {
-                                    continue;
+                                if (!mem_ptr_plausible(actor)) {
+                                    uint32_t al =
+                                        (uint32_t)(actor & 0xFFFFFFFF);
+                                    uint32_t ah =
+                                        (uint32_t)(actor >> 32);
+                                    if (guobj_found && al >= 2
+                                        && al <= 500000
+                                        && ah == al) {
+                                        uint64_t ar = 0;
+                                        if (chain_resolve_fobjectptr(
+                                                &ctx, guobj_objects,
+                                                guobj_item_size,
+                                                actor, &ar,
+                                                guobj_direct)
+                                            && ar != 0
+                                            && mem_ptr_plausible(ar))
+                                            actor = ar;
+                                        else
+                                            continue;
+                                    } else
+                                        continue;
+                                }
+                                {
+                                    uint64_t rc_raw = 0;
+                                    mem_read_u64(&ctx.target,
+                                        actor + 0x100, &rc_raw);
+                                    if (rc_raw != 0
+                                        && mem_ptr_plausible(rc_raw)) {
+                                        rc = rc_raw;
+                                    } else if (guobj_found
+                                        && rc_raw != 0) {
+                                        uint32_t rl =
+                                            (uint32_t)(rc_raw
+                                                & 0xFFFFFFFF);
+                                        uint32_t rh =
+                                            (uint32_t)(rc_raw >> 32);
+                                        if (rl >= 2
+                                            && rl <= 500000
+                                            && rh == rl) {
+                                            uint64_t rr = 0;
+                                            if (chain_resolve_fobjectptr(
+                                                    &ctx,
+                                                    guobj_objects,
+                                                    guobj_item_size,
+                                                    rc_raw, &rr,
+                                                    guobj_direct)
+                                                && rr != 0
+                                                && mem_ptr_plausible(rr))
+                                                rc = rr;
+                                        }
+                                    }
                                 }
                                 if (rc == 0
                                     || !mem_ptr_plausible(rc)) {
