@@ -391,30 +391,55 @@ int main(void)
 
     uint64_t pl=0;
     uint8_t pl_buf[0x600];
-    for(uint32_t wo=0x280;wo<=0x380;wo+=8){
-        uint64_t cand; memcpy(&cand,world_buf+wo,8);
-        if(!pp(cand)) continue;
-        uint8_t lbuf[0x600];
-        if(!mr(cand,lbuf,0x600)) continue;
-        for(int ao=0;ao+16<=0x600;ao+=8){
-            uint64_t dptr; uint32_t cnt,cap;
-            memcpy(&dptr,lbuf+ao,8);
-            memcpy(&cnt,lbuf+ao+8,4);
-            memcpy(&cap,lbuf+ao+12,4);
-            if(!pp(dptr)||cnt<50||cnt>50000||cap<cnt||cap>100000) continue;
-            uint64_t elems[3];
-            if(!mr(dptr,elems,24)) continue;
-            int v=0; for(int j=0;j<3;j++) if(pp(elems[j])) v++;
-            if(v>=2){
-                pl=cand;
-                memcpy(pl_buf,lbuf,0x600);
-                fprintf(stderr,"PL=0x%llx (world+0x%x)\n",(unsigned long long)pl,wo);
-                fprintf(g_det,"PL=0x%llx (world+0x%x)\n",(unsigned long long)pl,wo);
-                goto pl_found;
+    {
+        typedef struct { uint64_t addr; uint32_t wo; int best_div; } plc_t;
+        plc_t plc[20]; int nplc=0;
+        uint8_t (*plc_bufs)[0x600]=calloc(20,0x600);
+
+        for(uint32_t wo=0x280;wo<=0x380;wo+=8){
+            uint64_t cand; memcpy(&cand,world_buf+wo,8);
+            if(!pp(cand)) continue;
+            bool dup=false;
+            for(int i=0;i<nplc;i++) if(plc[i].addr==cand){dup=true;break;}
+            if(dup) continue;
+            uint8_t lbuf[0x600];
+            if(!mr(cand,lbuf,0x600)) continue;
+            int bdiv=0;
+            for(int ao=0;ao+16<=0x600;ao+=8){
+                uint64_t dptr; uint32_t cnt,cap;
+                memcpy(&dptr,lbuf+ao,8);
+                memcpy(&cnt,lbuf+ao+8,4);
+                memcpy(&cap,lbuf+ao+12,4);
+                if(!pp(dptr)||cnt<10||cnt>50000||cap<cnt||cap>100000) continue;
+                uint64_t elems[3];
+                if(!mr(dptr,elems,24)) continue;
+                int v=0; for(int j=0;j<3;j++) if(pp(elems[j])) v++;
+                if(v<2) continue;
+                int div=score_diversity(dptr,cnt);
+                if(div>bdiv) bdiv=div;
+            }
+            if(nplc<20){
+                plc[nplc]=(plc_t){cand,wo,bdiv};
+                memcpy(plc_bufs[nplc],lbuf,0x600);
+                fprintf(stderr,"  PL candidate: world+0x%x div=%d\n",wo,bdiv);
+                fprintf(g_det,"  PL candidate: world+0x%x (0x%llx) div=%d\n",
+                        wo,(unsigned long long)cand,bdiv);
+                nplc++;
             }
         }
+        int bp=-1;
+        for(int i=0;i<nplc;i++)
+            if(bp<0||plc[i].best_div>plc[bp].best_div) bp=i;
+        if(bp>=0){
+            pl=plc[bp].addr;
+            memcpy(pl_buf,plc_bufs[bp],0x600);
+            fprintf(stderr,"PL=0x%llx (world+0x%x) div=%d\n",
+                    (unsigned long long)pl,plc[bp].wo,plc[bp].best_div);
+            fprintf(g_det,"PL=0x%llx (world+0x%x) div=%d\n",
+                    (unsigned long long)pl,plc[bp].wo,plc[bp].best_div);
+        }
+        free(plc_bufs);
     }
-    pl_found:
     if(!pl){fprintf(stderr,"[!] PL non trovato\n");fclose(g_det);return 1;}
 
     /* ---- Phase 1: Find best TArray in PL, probe ---- */
