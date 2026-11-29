@@ -3680,16 +3680,16 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     "[dump] --- Pawn finder (PC + PlayerState) ---\n");
                 {
                     int pf_total = 0;
-                    /* Part A: scan PC 0x0..0x600 */
+                    /* Part A: scan PC 0x0..0xC00 */
                     fprintf(stderr, "[dump] PF-A: scanning PC "
-                            "0x%llx +0x0..0x600\n",
+                            "0x%llx +0x0..0xC00\n",
                             (unsigned long long)controller);
                     {
-                        uint8_t pc_buf[0x600];
+                        uint8_t pc_buf[0xC00];
                         if (mem_read(&ctx.target, controller,
                                      pc_buf, sizeof(pc_buf))) {
                             uint32_t poff;
-                            for (poff = 0; poff + 8 <= 0x600;
+                            for (poff = 0; poff + 8 <= 0xC00;
                                  poff += 8) {
                                 uint64_t cand;
                                 memcpy(&cand, pc_buf + poff, 8);
@@ -3703,21 +3703,30 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                 if (!mem_looks_like_uobject(
                                         &ctx.target, cand))
                                     continue;
-                                /* try RC at +0x1B0 then +0x100 */
+                                /* try RC at several offsets */
                                 uint64_t rc = 0;
                                 uint32_t rc_off = 0;
-                                uint64_t tmp;
-                                tmp = 0;
-                                mem_read_ptr(&ctx.target,
-                                    cand + 0x1B0, &tmp);
-                                if (tmp != 0 && mem_ptr_plausible(tmp)) {
-                                    rc = tmp; rc_off = 0x1B0;
-                                } else {
-                                    tmp = 0;
-                                    mem_read_ptr(&ctx.target,
-                                        cand + 0x100, &tmp);
-                                    if (tmp != 0 && mem_ptr_plausible(tmp)) {
-                                        rc = tmp; rc_off = 0x100;
+                                {
+                                    static const uint32_t rc_try[]
+                                        = {0x1B0, 0x100, 0x130,
+                                           0x150, 0x168, 0x180,
+                                           0x198, 0x1A0};
+                                    int _ri;
+                                    for (_ri = 0;
+                                         _ri < (int)(sizeof(rc_try)
+                                            /sizeof(rc_try[0]));
+                                         _ri++) {
+                                        uint64_t tmp = 0;
+                                        mem_read_ptr(&ctx.target,
+                                            cand + rc_try[_ri],
+                                            &tmp);
+                                        if (tmp != 0
+                                            && mem_ptr_plausible(
+                                                tmp)) {
+                                            rc = tmp;
+                                            rc_off = rc_try[_ri];
+                                            break;
+                                        }
                                     }
                                 }
                                 if (rc == 0) continue;
@@ -3725,9 +3734,9 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                    at several offsets */
                                 bool got_pos = false;
                                 static const uint32_t pos_offs[]
-                                    = {0x120, 0x130, 0x140, 0x150,
-                                       0x160, 0x1D0, 0x1E0, 0x1F0,
-                                       0x200, 0x210, 0x220};
+                                    = {0x110, 0x120, 0x130, 0x140,
+                                       0x150, 0x160, 0x1D0, 0x1E0,
+                                       0x1F0, 0x200, 0x210, 0x220};
                                 int qi;
                                 for (qi = 0;
                                      qi < (int)(sizeof(pos_offs)
@@ -4026,6 +4035,257 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         pf_total);
                 }
 
+                /* --- Reverse PC lookup: scan all accessible actors
+                   for fields pointing back to PC or PCM.
+                   Any actor referencing the controller is likely
+                   the pawn or a closely related object. --- */
+                fprintf(stderr,
+                    "[dump] --- Reverse PC lookup ---\n");
+                {
+                    uint64_t pcm_addr = 0;
+                    mem_read_ptr(&ctx.target,
+                        controller
+                        + mutable_off.apc_player_camera_manager,
+                        &pcm_addr);
+
+                    uint64_t needle[3];
+                    int n_needles = 0;
+                    needle[n_needles++] = controller;
+                    if (pcm_addr != 0)
+                        needle[n_needles++] = pcm_addr;
+                    /* first valid PlayerState as extra needle */
+                    {
+                        uint64_t gs_tmp = 0;
+                        mem_read_ptr(&ctx.target,
+                            world + 0x270, &gs_tmp);
+                        if (gs_tmp != 0) {
+                            uint64_t pa_d = 0;
+                            int32_t pa_n = 0;
+                            chain_read_tarray(&ctx,
+                                gs_tmp + 0x138,
+                                &pa_d, &pa_n);
+                            if (pa_n > 1) {
+                                uint64_t ps1 = 0;
+                                mem_read_ptr(&ctx.target,
+                                    pa_d + 8, &ps1);
+                                if (ps1 != 0
+                                    && mem_ptr_plausible(ps1))
+                                    needle[n_needles++] = ps1;
+                            }
+                        }
+                    }
+
+                    fprintf(stderr,
+                        "[dump] RL needles: PC=0x%llx",
+                        (unsigned long long)controller);
+                    if (n_needles > 1)
+                        fprintf(stderr, " PCM=0x%llx",
+                            (unsigned long long)pcm_addr);
+                    if (n_needles > 2)
+                        fprintf(stderr, " PS1=0x%llx",
+                            (unsigned long long)needle[2]);
+                    fprintf(stderr, "\n");
+
+                    int rl_hits = 0;
+
+                    /* helper: scan one actor array */
+                    #define RL_SCAN_ARRAY(label, arr_data, arr_num) \
+                    do { \
+                        int _si, _step = (arr_num) > 100 \
+                            ? ((arr_num) / 50) : 1; \
+                        for (_si = 0; _si < (arr_num) \
+                             && rl_hits < 30; _si += _step) { \
+                            uint64_t _a = 0; \
+                            if (!mem_read_ptr(&ctx.target, \
+                                    (arr_data) \
+                                    + (uint64_t)_si * 8, &_a)) \
+                                continue; \
+                            if (_a == 0 \
+                                || !mem_ptr_plausible(_a)) \
+                                continue; \
+                            if (_a == controller \
+                                || _a == pcm_addr) \
+                                continue; \
+                            uint8_t _buf[0x400]; \
+                            if (!mem_read(&ctx.target, \
+                                    _a, _buf, sizeof(_buf))) \
+                                continue; \
+                            uint32_t _off; \
+                            for (_off = 0; \
+                                 _off + 8 <= 0x400; \
+                                 _off += 8) { \
+                                uint64_t _v; \
+                                memcpy(&_v, _buf + _off, 8); \
+                                int _ni; \
+                                for (_ni = 0; \
+                                     _ni < n_needles; _ni++) { \
+                                    if (_v == needle[_ni]) { \
+                                        const char *_nm = \
+                                            _ni == 0 ? "PC" : \
+                                            _ni == 1 ? \
+                                            (n_needles > 2 \
+                                             ? "PCM" : "PS1") \
+                                            : "PS1"; \
+                                        fprintf(stderr, \
+                                            "[dump] RL %s[%d]" \
+                                            "+0x%03x -> %s " \
+                                            "actor=0x%llx", \
+                                            (label), _si, _off, \
+                                            _nm, \
+                                            (unsigned long long) \
+                                                _a); \
+                                        /* check if UObject */ \
+                                        if (mem_looks_like_uobject( \
+                                                &ctx.target, _a)) \
+                                            fprintf(stderr, \
+                                                " UObj"); \
+                                        /* try position read */ \
+                                        uint32_t _rco; \
+                                        for (_rco = 0x100; \
+                                             _rco <= 0x200; \
+                                             _rco += 0x10) { \
+                                            uint64_t _rc = 0; \
+                                            mem_read_ptr( \
+                                                &ctx.target, \
+                                                _a + _rco, \
+                                                &_rc); \
+                                            if (_rc == 0 \
+                                                || !mem_ptr_plausible(_rc)) \
+                                                continue; \
+                                            double _d[3]; \
+                                            if (mem_read( \
+                                                    &ctx.target, \
+                                                    _rc + 0x110, \
+                                                    _d, 24) \
+                                                && isfinite(_d[0]) \
+                                                && isfinite(_d[1]) \
+                                                && isfinite(_d[2])) { \
+                                                double _m = sqrt( \
+                                                    _d[0]*_d[0] \
+                                                    + _d[1]*_d[1] \
+                                                    + _d[2]*_d[2]); \
+                                                if (_m > 100.0 \
+                                                    && _m < 2e7) { \
+                                                    fprintf(stderr, \
+                                                        " RC+0x%x" \
+                                                        " pos=(%.0f," \
+                                                        "%.0f,%.0f)", \
+                                                        _rco, \
+                                                        _d[0], _d[1], \
+                                                        _d[2]); \
+                                                    break; \
+                                                } \
+                                            } \
+                                            if (mem_read( \
+                                                    &ctx.target, \
+                                                    _rc + 0x140, \
+                                                    _d, 24) \
+                                                && isfinite(_d[0]) \
+                                                && isfinite(_d[1]) \
+                                                && isfinite(_d[2])) { \
+                                                double _m = sqrt( \
+                                                    _d[0]*_d[0] \
+                                                    + _d[1]*_d[1] \
+                                                    + _d[2]*_d[2]); \
+                                                if (_m > 100.0 \
+                                                    && _m < 2e7) { \
+                                                    fprintf(stderr, \
+                                                        " RC+0x%x" \
+                                                        " relpos=" \
+                                                        "(%.0f," \
+                                                        "%.0f,%.0f)", \
+                                                        _rco, \
+                                                        _d[0], _d[1], \
+                                                        _d[2]); \
+                                                    break; \
+                                                } \
+                                            } \
+                                        } \
+                                        fprintf(stderr, "\n"); \
+                                        rl_hits++; \
+                                    } \
+                                } \
+                            } \
+                        } \
+                    } while (0)
+
+                    /* scan match actors */
+                    if (match_actors_avail
+                        && match_tarray_obj != 0) {
+                        uint64_t ma_d = 0;
+                        int32_t ma_n = 0;
+                        chain_read_tarray(&ctx,
+                            match_tarray_obj + 0x140,
+                            &ma_d, &ma_n);
+                        if (ma_n > 0) {
+                            fprintf(stderr,
+                                "[dump] RL scanning MA "
+                                "(%d actors)\n", ma_n);
+                            RL_SCAN_ARRAY("MA", ma_d, ma_n);
+                        }
+                    }
+
+                    /* scan persistent level actors */
+                    if (persistent_level != 0) {
+                        uint64_t pl_d = 0;
+                        int32_t pl_n = 0;
+                        chain_read_tarray(&ctx,
+                            persistent_level + 0xe0,
+                            &pl_d, &pl_n);
+                        if (pl_n > 0) {
+                            fprintf(stderr,
+                                "[dump] RL scanning PL "
+                                "(%d actors)\n", pl_n);
+                            RL_SCAN_ARRAY("PL", pl_d, pl_n);
+                        }
+                    }
+
+                    /* scan streaming levels actors */
+                    if (levels_found) {
+                        uint64_t ll_d = 0;
+                        int32_t ll_n = 0;
+                        chain_read_tarray(&ctx,
+                            world + levels_offset,
+                            &ll_d, &ll_n);
+                        int lli;
+                        for (lli = 0;
+                             lli < ll_n && lli < 10
+                             && rl_hits < 30;
+                             lli++) {
+                            uint64_t lvl = 0;
+                            mem_read_ptr(&ctx.target,
+                                ll_d + (uint64_t)lli * 8,
+                                &lvl);
+                            if (lvl == 0
+                                || lvl == persistent_level)
+                                continue;
+                            uint64_t la_d = 0;
+                            int32_t la_n = 0;
+                            chain_read_tarray(&ctx,
+                                lvl + 0xe0,
+                                &la_d, &la_n);
+                            if (la_n > 0) {
+                                char lbl[32];
+                                snprintf(lbl, sizeof(lbl),
+                                    "SL%d", lli);
+                                RL_SCAN_ARRAY(lbl,
+                                    la_d, la_n);
+                            }
+                        }
+                    }
+
+                    #undef RL_SCAN_ARRAY
+
+                    fprintf(stderr,
+                        "[dump] RL total: %d hits\n",
+                        rl_hits);
+
+                    /* if we found a hit that refs PC and
+                       has a position, set it as pawn */
+                    /* (handled in next iteration after
+                       user reports results) */
+                }
+
                 fprintf(stderr, "[dump] --- fine ---\n");
                 world_dumped = true;
             }
@@ -4089,7 +4349,9 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         if (chain_read_camera(&ctx, controller, &camera)
                             && (camera.position.x != 0.0
                                 || camera.position.y != 0.0
-                                || camera.position.z != 0.0)) {
+                                || camera.position.z != 0.0)
+                            && vec3_plausible(camera.position, 1e7)
+                            && vec3_length(camera.position) > 50.0) {
                             fprintf(stderr,
                                     "[scan] camera dbl: PCM+0x%x "
                                     "pos=(%.0f,%.0f,%.0f) fov=%.1f\n",
@@ -4105,7 +4367,9 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                             if (chain_read_camera(&ctx, controller, &camera)
                                 && (camera.position.x != 0.0
                                     || camera.position.y != 0.0
-                                    || camera.position.z != 0.0)) {
+                                    || camera.position.z != 0.0)
+                                && vec3_plausible(camera.position, 1e7)
+                                && vec3_length(camera.position) > 50.0) {
                                 fprintf(stderr,
                                         "[scan] camera flt: PCM+0x%x "
                                         "pos=(%.0f,%.0f,%.0f) fov=%.1f\n",
@@ -4340,10 +4604,13 @@ static int run_live(const cli_options *options, const ue_offsets *off)
             }
 
             /* --- Raccolta attori --- */
-            bool cam_at_origin = vec3_length(camera.position) < 1.0;
+            bool cam_at_origin = vec3_length(camera.position) < 1.0
+                || !vec3_plausible(camera.position, 1e7);
             double collect_dist = cam_at_origin
                 ? 1e9
                 : options->max_meters * 100.0;
+            if (cam_at_origin && vec3_length(camera.position) >= 1.0)
+                camera.position = vec3_make(0, 0, 0);
 
             /* Primary: PlayerArray raw-pointer scan (no GUObjectArray) */
             actor_count = chain_collect_via_playerarray(
