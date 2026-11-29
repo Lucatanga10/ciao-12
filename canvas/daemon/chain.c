@@ -469,12 +469,15 @@ int chain_collect_actors(const chain_ctx *ctx, uint64_t world,
                 position = vec3_make(
                     (double)raw[0], (double)raw[1],
                     (double)raw[2]);
-                if (!vec3_plausible(position, OJBS_WORLD_LIMIT))
+                if (!vec3_plausible(position, OJBS_WORLD_LIMIT)
+                    || vec3_length(position) < 100.0)
                     continue;
             } else {
                 if (!chain_read_vector(ctx,
                     rc_alt + ctx->off->uscene_relative_location,
                     &position))
+                    continue;
+                if (vec3_length(position) < 100.0)
                     continue;
             }
         }

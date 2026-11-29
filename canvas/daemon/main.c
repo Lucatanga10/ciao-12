@@ -1679,13 +1679,19 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         fprintf(stderr,
                             "[dump] pawn pos found "
                             "(rc=+0x%x loc=+0x%x %s) "
-                            "— SDK offsets preserved "
-                            "(rc=0x%x loc=0x%x)\n",
+                            "— overriding SDK offsets "
+                            "(was rc=0x%x loc=0x%x)\n",
                             pawn_rc_off, pawn_loc_off,
                             pawn_loc_float
                                 ? "float" : "double",
                             mutable_off.aactor_root_component,
                             mutable_off.uscene_relative_location);
+                        mutable_off.aactor_root_component
+                            = pawn_rc_off;
+                        mutable_off.uscene_relative_location
+                            = pawn_loc_off;
+                        mutable_off.uscene_location_is_float
+                            = pawn_loc_float;
                     }
                 }
 
@@ -3667,6 +3673,14 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     collect_dist,
                     actors, OJBS_MAX_ACTORS,
                     guobj_direct);
+                if (actor_count == 0 && match_actors_avail) {
+                    actor_count =
+                        chain_collect_actors_from_tarray(
+                            &ctx, match_tarray_obj + 0x140,
+                            self_pawn, camera.position,
+                            collect_dist,
+                            actors, OJBS_MAX_ACTORS);
+                }
                 if (actor_count == 0) {
                     actor_count = chain_collect_actors(
                         &ctx, world, real_pawn,
