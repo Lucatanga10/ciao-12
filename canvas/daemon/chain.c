@@ -7,6 +7,35 @@
 /* Il mondo di UE e' grande ma non infinito: oltre questo, la lettura e' rotta. */
 #define OJBS_WORLD_LIMIT 2.0e7
 
+static bool resolve_ptr_or_handle(const chain_ctx *ctx, uint64_t address,
+                                  uint64_t *out_ptr)
+{
+    uint64_t raw = 0;
+    if (!mem_read_u64(&ctx->target, address, &raw)) return false;
+    if (raw == 0) return false;
+    if (mem_ptr_plausible(raw)) {
+        *out_ptr = raw;
+        return true;
+    }
+    if (ctx->guobj_available) {
+        uint32_t lo = (uint32_t)(raw & 0xFFFFFFFF);
+        uint32_t hi = (uint32_t)(raw >> 32);
+        if (lo >= 2 && lo <= 500000 && hi == lo) {
+            uint64_t resolved = 0;
+            if (chain_resolve_fobjectptr(ctx, ctx->guobj_objects,
+                                         ctx->guobj_item_size,
+                                         raw, &resolved,
+                                         ctx->guobj_direct)) {
+                if (resolved != 0 && mem_ptr_plausible(resolved)) {
+                    *out_ptr = resolved;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool chain_read_vector(const chain_ctx *ctx, uint64_t address, vec3 *out)
 {
     if (ctx == NULL || ctx->off == NULL || out == NULL) {
@@ -280,29 +309,31 @@ bool chain_actor_position(const chain_ctx *ctx, uint64_t actor, vec3 *out)
         return false;
     }
 
-    if (!mem_read_ptr(&ctx->target,
-                      actor + ctx->off->aactor_root_component,
-                      &root)) {
-        return false;
+    if (!resolve_ptr_or_handle(ctx,
+                              actor + ctx->off->aactor_root_component,
+                              &root)) {
+        root = 0;
     }
 
     /* primary: RelativeLocation from RootComponent */
-    if (ctx->off->uscene_location_is_float) {
-        float raw[3];
-        if (mem_read(&ctx->target,
-                     root + ctx->off->uscene_relative_location,
-                     raw, sizeof(raw))) {
-            *out = vec3_make((double)raw[0], (double)raw[1], (double)raw[2]);
-            if (vec3_plausible(*out, OJBS_WORLD_LIMIT)
-                && vec3_length(*out) >= 100.0) {
-                return true;
+    if (root != 0) {
+        if (ctx->off->uscene_location_is_float) {
+            float raw[3];
+            if (mem_read(&ctx->target,
+                         root + ctx->off->uscene_relative_location,
+                         raw, sizeof(raw))) {
+                *out = vec3_make((double)raw[0], (double)raw[1], (double)raw[2]);
+                if (vec3_plausible(*out, OJBS_WORLD_LIMIT)
+                    && vec3_length(*out) >= 100.0) {
+                    return true;
+                }
             }
-        }
-    } else {
-        if (chain_read_vector(ctx,
-                root + ctx->off->uscene_relative_location, out)) {
-            if (vec3_length(*out) >= 100.0) {
-                return true;
+        } else {
+            if (chain_read_vector(ctx,
+                    root + ctx->off->uscene_relative_location, out)) {
+                if (vec3_length(*out) >= 100.0) {
+                    return true;
+                }
             }
         }
     }
@@ -396,13 +427,28 @@ int chain_collect_actors(const chain_ctx *ctx, uint64_t world,
         if (actor == 0 || actor == skip_actor) {
             continue;
         }
-        if (!mem_ptr_plausible(actor)) {
-            continue;
-        }
 
         lo = (uint32_t)(actor & 0xFFFFFFFF);
         hi = (uint32_t)(actor >> 32);
-        if (lo == hi && lo < 1000000) {
+        if (!mem_ptr_plausible(actor)) {
+            if (ctx->guobj_available && lo >= 2
+                && lo <= 500000 && hi == lo) {
+                uint64_t resolved = 0;
+                if (chain_resolve_fobjectptr(ctx,
+                        ctx->guobj_objects,
+                        ctx->guobj_item_size,
+                        actor, &resolved,
+                        ctx->guobj_direct)
+                    && resolved != 0
+                    && mem_ptr_plausible(resolved)) {
+                    actor = resolved;
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        } else if (lo == hi && lo < 1000000) {
             continue;
         }
 
@@ -1170,7 +1216,25 @@ int chain_collect_actors_from_tarray(const chain_ctx *ctx,
             continue;
         }
         if (!mem_ptr_plausible(actor)) {
-            continue;
+            uint32_t a_lo = (uint32_t)(actor & 0xFFFFFFFF);
+            uint32_t a_hi = (uint32_t)(actor >> 32);
+            if (ctx->guobj_available && a_lo >= 2
+                && a_lo <= 500000 && a_hi == a_lo) {
+                uint64_t resolved = 0;
+                if (chain_resolve_fobjectptr(ctx,
+                        ctx->guobj_objects,
+                        ctx->guobj_item_size,
+                        actor, &resolved,
+                        ctx->guobj_direct)
+                    && resolved != 0
+                    && mem_ptr_plausible(resolved)) {
+                    actor = resolved;
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
         }
         if (!chain_actor_position(ctx, actor, &position)) {
             continue;
@@ -1682,52 +1746,46 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
                 continue;
             }
 
-            if (!mem_read_ptr(&ctx->target,
-                              pawn + rc_off, &rc)) {
+            if (!resolve_ptr_or_handle(ctx, pawn + rc_off, &rc)) {
                 if (coll_verbose && diag_ps < 3) {
+                    uint64_t rc_raw = 0;
+                    mem_read_u64(&ctx->target, pawn + rc_off, &rc_raw);
                     fprintf(stderr,
                         "[coll] PS[%d]+0x%x "
-                        "pawn=0x%llx rc read fail\n",
+                        "pawn=0x%llx rc=0x%llx bad\n",
                         i, ps_off,
-                        (unsigned long long)pawn);
+                        (unsigned long long)pawn,
+                        (unsigned long long)rc_raw);
                 }
-                continue;
+                rc = 0;
             }
-            if (rc == 0 || !mem_ptr_plausible(rc)) {
-                if (coll_verbose && diag_ps < 3) {
-                    fprintf(stderr,
-                        "[coll] PS[%d]+0x%x "
-                        "pawn rc=0x%llx bad\n",
-                        i, ps_off,
-                        (unsigned long long)rc);
-                }
-                continue;
-            }
-            rc_ok++;
+            if (rc != 0) rc_ok++;
 
             {
                 bool got_pos = false;
-                if (loc_float) {
-                    float fxyz[3];
-                    if (mem_read(&ctx->target,
-                                  rc + loc_off, fxyz, 12)) {
-                        pos = vec3_make((double)fxyz[0],
-                                        (double)fxyz[1],
-                                        (double)fxyz[2]);
-                        if (vec3_finite(pos)
-                            && vec3_plausible(pos, OJBS_WORLD_LIMIT)
-                            && vec3_length(pos) >= 100.0)
-                            got_pos = true;
-                    }
-                } else {
-                    double dxyz[3];
-                    if (mem_read(&ctx->target,
-                                  rc + loc_off, dxyz, 24)) {
-                        pos = vec3_make(dxyz[0], dxyz[1], dxyz[2]);
-                        if (vec3_finite(pos)
-                            && vec3_plausible(pos, OJBS_WORLD_LIMIT)
-                            && vec3_length(pos) >= 100.0)
-                            got_pos = true;
+                if (rc != 0) {
+                    if (loc_float) {
+                        float fxyz[3];
+                        if (mem_read(&ctx->target,
+                                      rc + loc_off, fxyz, 12)) {
+                            pos = vec3_make((double)fxyz[0],
+                                            (double)fxyz[1],
+                                            (double)fxyz[2]);
+                            if (vec3_finite(pos)
+                                && vec3_plausible(pos, OJBS_WORLD_LIMIT)
+                                && vec3_length(pos) >= 100.0)
+                                got_pos = true;
+                        }
+                    } else {
+                        double dxyz[3];
+                        if (mem_read(&ctx->target,
+                                      rc + loc_off, dxyz, 24)) {
+                            pos = vec3_make(dxyz[0], dxyz[1], dxyz[2]);
+                            if (vec3_finite(pos)
+                                && vec3_plausible(pos, OJBS_WORLD_LIMIT)
+                                && vec3_length(pos) >= 100.0)
+                                got_pos = true;
+                        }
                     }
                 }
                 /* fallback: FRepMovement.Location at pawn+0x100 */

@@ -19,6 +19,10 @@
 typedef struct {
     mem_target target;
     const ue_offsets *off;
+    uint64_t guobj_objects;
+    int guobj_item_size;
+    bool guobj_direct;
+    bool guobj_available;
 } chain_ctx;
 
 typedef struct {

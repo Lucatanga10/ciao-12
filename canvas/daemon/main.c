@@ -741,6 +741,10 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                             &guobj_objects,
                             &guobj_item_size)) {
                         guobj_found = true;
+                        ctx.guobj_objects = guobj_objects;
+                        ctx.guobj_item_size = guobj_item_size;
+                        ctx.guobj_direct = false;
+                        ctx.guobj_available = true;
                         fprintf(stderr,
                             "[dump] GUOBJ FOUND: Objects="
                             "0x%llx isz=%d\n",
@@ -774,13 +778,32 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                          rco <= 0x300;
                                          rco += 8) {
                                         uint64_t rc = 0;
+                                        bool got_rc2 = false;
                                         mem_read_ptr(
                                             &ctx.target,
                                             real_pawn + rco,
                                             &rc);
-                                        if (rc == 0
-                                            || !mem_ptr_plausible(rc))
-                                            continue;
+                                        if (rc != 0
+                                            && mem_ptr_plausible(rc)) {
+                                            got_rc2 = true;
+                                        } else if (ctx.guobj_available) {
+                                            uint64_t raw2 = 0;
+                                            mem_read_u64(&ctx.target,
+                                                real_pawn + rco, &raw2);
+                                            uint32_t lo2 = (uint32_t)(raw2 & 0xFFFFFFFF);
+                                            uint32_t hi2 = (uint32_t)(raw2 >> 32);
+                                            if (lo2 >= 2 && lo2 <= 500000 && hi2 == lo2) {
+                                                uint64_t res2 = 0;
+                                                if (chain_resolve_fobjectptr(&ctx,
+                                                        ctx.guobj_objects, ctx.guobj_item_size,
+                                                        raw2, &res2, ctx.guobj_direct)
+                                                    && res2 != 0 && mem_ptr_plausible(res2)) {
+                                                    rc = res2;
+                                                    got_rc2 = true;
+                                                }
+                                            }
+                                        }
+                                        if (!got_rc2) continue;
                                         if (!mem_looks_like_uobject(
                                                 &ctx.target, rc))
                                             continue;
@@ -1514,6 +1537,14 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     }
                 }
 
+                /* sync ctx with any heap-scan updates */
+                if (guobj_found) {
+                    ctx.guobj_objects = guobj_objects;
+                    ctx.guobj_item_size = guobj_item_size;
+                    ctx.guobj_direct = guobj_direct;
+                    ctx.guobj_available = true;
+                }
+
                 /* --- pawn RC probe (after heap scan) --- */
                 if (real_pawn != 0 && !pawn_pos_locked) {
                     fprintf(stderr,
@@ -1525,11 +1556,39 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     for (rco = 0x100; rco <= 0x400;
                          rco += 8) {
                         uint64_t rc = 0;
+                        bool got_rc = false;
                         mem_read_ptr(&ctx.target,
                             real_pawn + rco, &rc);
-                        if (rc == 0
-                            || !mem_ptr_plausible(rc))
-                            continue;
+                        if (rc != 0
+                            && mem_ptr_plausible(rc)) {
+                            got_rc = true;
+                        } else if (ctx.guobj_available) {
+                            uint64_t raw = 0;
+                            mem_read_u64(&ctx.target,
+                                real_pawn + rco, &raw);
+                            uint32_t lo32 =
+                                (uint32_t)(raw & 0xFFFFFFFF);
+                            uint32_t hi32 =
+                                (uint32_t)(raw >> 32);
+                            if (lo32 >= 2
+                                && lo32 <= 500000
+                                && hi32 == lo32) {
+                                uint64_t resolved = 0;
+                                if (chain_resolve_fobjectptr(
+                                        &ctx,
+                                        ctx.guobj_objects,
+                                        ctx.guobj_item_size,
+                                        raw, &resolved,
+                                        ctx.guobj_direct)
+                                    && resolved != 0
+                                    && mem_ptr_plausible(
+                                           resolved)) {
+                                    rc = resolved;
+                                    got_rc = true;
+                                }
+                            }
+                        }
+                        if (!got_rc) continue;
                         if (!mem_looks_like_uobject(
                                 &ctx.target, rc))
                             continue;
@@ -3328,6 +3387,9 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     if (chain_scan_camera_offset(&ctx, pcm, &cam_off)) {
                         uint32_t old_cache = mutable_off.apcm_camera_cache_private;
                         bool old_float = mutable_off.fmvi_location_is_float;
+                        uint32_t old_fov_off = mutable_off.fmvi_fov;
+                        uint32_t old_loc_off = mutable_off.fmvi_location;
+                        uint32_t old_rot_off = mutable_off.fmvi_rotation;
                         mutable_off.apcm_camera_cache_private = cam_off;
                         mutable_off.apcm_pov_in_cache_entry = 0;
                         /* try double layout first */
@@ -3364,9 +3426,9 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                             } else {
                                 mutable_off.apcm_camera_cache_private = old_cache;
                                 mutable_off.fmvi_location_is_float = old_float;
-                                mutable_off.fmvi_location = 0x0;
-                                mutable_off.fmvi_rotation = 0x18;
-                                mutable_off.fmvi_fov = 0x30;
+                                mutable_off.fmvi_location = old_loc_off;
+                                mutable_off.fmvi_rotation = old_rot_off;
+                                mutable_off.fmvi_fov = old_fov_off;
                                 fprintf(stderr,
                                         "[scan] camera: PCM+0x%x trovato ma "
                                         "read fallita, ripristino 0x%x\n",
@@ -3605,15 +3667,14 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     collect_dist,
                     actors, OJBS_MAX_ACTORS,
                     guobj_direct);
-                if (actor_count == 0 && position_locked) {
+                if (actor_count == 0) {
                     actor_count = chain_collect_actors(
                         &ctx, world, real_pawn,
                         camera.position,
                         collect_dist,
                         actors, OJBS_MAX_ACTORS);
                 }
-            } else if (match_actors_avail &&
-                       (ftransform_locked || position_locked)) {
+            } else if (match_actors_avail) {
                 actor_count = chain_collect_actors_from_tarray(
                     &ctx, match_tarray_obj + 0x140,
                     self_pawn, camera.position,
