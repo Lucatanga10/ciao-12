@@ -1,10 +1,9 @@
 /*
- * ojbs heapscan v6c — actor list probe (vtable diversity)
+ * ojbs heapscan v6d — multi-source actor scan
  *
- * Discovers PersistentLevel actor array from UWorld,
- * scores TArray candidates by vtable class diversity,
- * probes each class for position data via sub-object chain,
- * diffs for movement to identify player pawns.
+ * Discovers ALL TArray candidates from UWorld children,
+ * scores each by vtable diversity, probes actors from
+ * the top sources for position data, diffs for movement.
  *
  * Build: aarch64-linux-gnu-gcc -static -O2 -std=c11 heapscan.c -lm -o heapscan
  * Run:   su -c "/data/local/tmp/ojbs/heapscan"
@@ -29,8 +28,7 @@
 #define MAX_MOD_PAGES 512
 #define MAX_ACTORS    5000
 #define MAX_GROUPS    400
-#define TOP_PROBE     30
-#define PROBE_N       3
+#define PROBE_PER_GRP 50
 
 static pid_t g_pid;
 static FILE *g_det;
@@ -139,285 +137,88 @@ static void hexline(FILE *f, const uint8_t *b, int off) {
 
 typedef struct { uint64_t vt; int count; int first; } grp_t;
 
-/* ========== main ========== */
-int main(void)
-{
-    fprintf(stderr,"=== ojbs heapscan v6c — vtable diversity ===\n\n");
-    fprintf(stderr,"DEVI ESSERE IN PARTITA e MUOVERTI TANTO!\n");
-    fprintf(stderr,"Corri, salta, gira la visuale — NON stare fermo!\n");
-    fprintf(stderr,"Lo scanner parte tra %d secondi...\n\n",DELAY_SEC);
-    for(int s=DELAY_SEC;s>0;s--){fprintf(stderr,"\r  %d...  ",s);fflush(stderr);sleep(1);}
-    fprintf(stderr,"\r  VIA!    \n\n");
-
-    g_pid=find_pid("com.epicgames.fortnite");
-    if(!g_pid){fprintf(stderr,"[!] Fortnite non trovato\n");return 1;}
-
-    uint64_t mb=0,msz=0;
-    if(!find_module(MODULE_NAME,&mb,&msz)){fprintf(stderr,"[!] modulo non trovato\n");return 1;}
-
-    reg_t mpage[MAX_MOD_PAGES];
-    int nmp=collect_mod_pages(MODULE_NAME,mpage,MAX_MOD_PAGES);
-
-    g_det=fopen(DETAIL_PATH,"w");
-    if(!g_det){fprintf(stderr,"[!] no file\n");return 1;}
-    fprintf(g_det,"=== heapscan v6c vtable diversity ===\nPID:%d\n\n",g_pid);
-
-    /* ---- chain walk ---- */
-    uint64_t world=0; rp(mb+GWORLD_RVA,&world);
-    if(!world){fprintf(stderr,"[!] GWorld NULL — sei in partita?\n");fclose(g_det);return 1;}
-
-    uint64_t gi=0; rp(world+0x170,&gi);
-    uint64_t lpd=0; if(gi) rp(gi+0x168,&lpd);
-    uint64_t lp0=0; if(lpd) rp(lpd,&lp0);
-    uint64_t pc=0;  if(lp0) rp(lp0+0x20,&pc);
-    uint64_t pcm=0; if(pc) rp(pc+0x338,&pcm);
-    if(pcm&&pp(pcm)){float f=0;rf(pcm+0x15B0,&f);if(f<30||f>150)pcm=0;}
-
-    float yaw0=0; if(pc) rf(pc+0x320,&yaw0);
-
-    fprintf(stderr,"world=0x%llx pc=0x%llx pcm=0x%llx yaw=%.1f\n",
-            (unsigned long long)world,(unsigned long long)pc,
-            (unsigned long long)pcm,yaw0);
-    fprintf(g_det,"world=0x%llx pc=0x%llx pcm=0x%llx\n\n",
-            (unsigned long long)world,(unsigned long long)pc,(unsigned long long)pcm);
-
-    /* ---- find PL + actor TArray ---- */
-    fprintf(stderr,"\n--- Finding actor array ---\n");
-
-    uint8_t world_buf[0x800];
-    if(!mr(world,world_buf,0x800)){
-        fprintf(stderr,"[!] can't read UWorld\n");fclose(g_det);return 1;
-    }
-    fprintf(g_det,"--- UWorld hex (0x200) ---\n");
-    for(int r=0;r<0x200/32;r++) hexline(g_det,world_buf,r*32);
-    fprintf(g_det,"\n");
-
-    uint64_t best_pl=0;
-    int best_arr_off=-1;
-    uint32_t best_arr_cnt=0;
-    uint8_t best_pl_buf[0x600];
-    int best_world_off=0;
-    int candidates=0;
-
-    /* METHOD 1: UWorld -> pointer -> object with large TArray */
-    for(uint32_t wo=0;wo+8<=0x600;wo+=8){
-        uint64_t cand;
-        memcpy(&cand,world_buf+wo,8);
-        if(!pp(cand)) continue;
-
-        uint8_t lbuf[0x600];
-        if(!mr(cand,lbuf,0x600)) continue;
-
-        for(int ao=0;ao+16<=0x600;ao+=8){
-            uint64_t dptr; uint32_t cnt,cap;
-            memcpy(&dptr,lbuf+ao,8);
-            memcpy(&cnt,lbuf+ao+8,4);
-            memcpy(&cap,lbuf+ao+12,4);
-            if(!pp(dptr)||cnt<10||cnt>50000||cap<cnt||cap>100000) continue;
-
-            uint64_t elems[5];
-            if(!mr(dptr,elems,40)) continue;
-            int valid=0;
-            for(int j=0;j<5;j++) if(pp(elems[j])) valid++;
-            if(valid<3) continue;
-
-            candidates++;
-            fprintf(g_det,"  M1: world+0x%x->0x%llx arr+0x%x cnt=%u cap=%u valid=%d/5\n",
-                    wo,(unsigned long long)cand,ao,cnt,cap,valid);
-
-            if(cnt>best_arr_cnt){
-                best_pl=cand; best_arr_off=ao; best_arr_cnt=cnt;
-                best_world_off=wo;
-                memcpy(best_pl_buf,lbuf,0x600);
-            }
-        }
-    }
-
-    /* METHOD 2: UWorld -> TArray<ULevel*> -> Levels[0] -> actor array */
-    if(!best_pl){
-        fprintf(g_det,"\n  M1 failed, trying M2 (Levels TArray)...\n");
-        for(uint32_t wo=0;wo+16<=0x600;wo+=8){
-            uint64_t dptr; uint32_t cnt,cap;
-            memcpy(&dptr,world_buf+wo,8);
-            memcpy(&cnt,world_buf+wo+8,4);
-            memcpy(&cap,world_buf+wo+12,4);
-            if(!pp(dptr)||cnt<1||cnt>200||cap<cnt||cap>500) continue;
-
-            uint64_t lev0=0;
-            if(!rp(dptr,&lev0)||!pp(lev0)) continue;
-
-            uint8_t lbuf[0x600];
-            if(!mr(lev0,lbuf,0x600)) continue;
-
-            for(int ao=0;ao+16<=0x600;ao+=8){
-                uint64_t ad; uint32_t ac,acap;
-                memcpy(&ad,lbuf+ao,8);
-                memcpy(&ac,lbuf+ao+8,4);
-                memcpy(&acap,lbuf+ao+12,4);
-                if(!pp(ad)||ac<10||ac>50000||acap<ac||acap>100000) continue;
-
-                uint64_t elems[5];
-                if(!mr(ad,elems,40)) continue;
-                int valid=0;
-                for(int j=0;j<5;j++) if(pp(elems[j])) valid++;
-                if(valid<3) continue;
-
-                candidates++;
-                fprintf(g_det,"  M2: world+0x%x->levels[0]=0x%llx arr+0x%x cnt=%u\n",
-                        wo,(unsigned long long)lev0,ao,ac);
-
-                if(ac>best_arr_cnt){
-                    best_pl=lev0; best_arr_off=ao; best_arr_cnt=ac;
-                    best_world_off=wo;
-                    memcpy(best_pl_buf,lbuf,0x600);
-                }
-            }
-        }
-    }
-
-    /* METHOD 3: scan UWorld pointers for ANY readable object, dump stats */
-    if(!best_pl){
-        fprintf(g_det,"\n  M2 failed. UWorld pointer survey:\n");
-        for(uint32_t wo=0;wo+8<=0x400;wo+=8){
-            uint64_t v;
-            memcpy(&v,world_buf+wo,8);
-            if(!pp(v)) continue;
-            uint64_t vt=0;
-            bool rok=rp(v,&vt);
-            bool mod=rok&&in_mp(vt,mpage,nmp);
-            fprintf(g_det,"  +0x%03x: 0x%llx read=%d modvt=%d\n",
-                    wo,(unsigned long long)v,rok,mod);
-        }
-        fprintf(stderr,"[!] actor array non trovato — dettagli nel file\n");
-        fprintf(g_det,"\n[!] no actor array found after M1+M2+survey\n");
-        fclose(g_det); return 1;
-    }
-
-    /* ---- re-score ALL TArrays in PL by vtable diversity ---- */
-    fprintf(stderr,"Scoring TArrays by vtable diversity...\n");
-    fprintf(g_det,"\n--- TARRAY DIVERSITY SCORING ---\n");
-    {
-        typedef struct { int off; uint64_t data; uint32_t cnt; int valid; int unique; } tc_t;
-        tc_t tc[50]; int ntc=0;
-
-        for(int ao=0;ao+16<=0x600&&ntc<50;ao+=8){
-            uint64_t dptr; uint32_t cnt,cap;
-            memcpy(&dptr,best_pl_buf+ao,8);
-            memcpy(&cnt,best_pl_buf+ao+8,4);
-            memcpy(&cap,best_pl_buf+ao+12,4);
-            if(!pp(dptr)||cnt<10||cnt>50000||cap<cnt||cap>100000) continue;
-
-            uint64_t elems[5];
-            if(!mr(dptr,elems,40)) continue;
-            int ve=0;
-            for(int j=0;j<5;j++) if(pp(elems[j])) ve++;
-            if(ve<3) continue;
-
-            int sn=cnt>200?200:(int)cnt;
-            uint64_t *sp=calloc(sn,8);
-            if(!mr(dptr,sp,sn*8)){free(sp);continue;}
-
-            int nv=0;
-            uint64_t uv[100]; int nuv=0;
-            for(int i=0;i<sn;i++){
-                if(!pp(sp[i])) continue;
-                uint64_t vt=0;
-                if(!rp(sp[i],&vt)||!in_mp(vt,mpage,nmp)) continue;
-                nv++;
-                bool dup=false;
-                for(int v=0;v<nuv;v++) if(uv[v]==vt){dup=true;break;}
-                if(!dup&&nuv<100) uv[nuv++]=vt;
-            }
-            free(sp);
-
-            if(nv>=3){
-                tc[ntc++]=(tc_t){ao,dptr,cnt,nv,nuv};
-                fprintf(g_det,"  PL+0x%x: cnt=%u valid=%d unique_vt=%d\n",ao,cnt,nv,nuv);
-                fprintf(stderr,"  PL+0x%x: cnt=%u valid=%d unique_vt=%d\n",ao,cnt,nv,nuv);
-            }
-        }
-
-        if(ntc>0){
-            int bi=0;
-            for(int i=1;i<ntc;i++){
-                if(tc[i].unique>tc[bi].unique||
-                   (tc[i].unique==tc[bi].unique&&tc[i].valid>tc[bi].valid))
-                    bi=i;
-            }
-            best_arr_off=tc[bi].off;
-            best_arr_cnt=tc[bi].cnt;
-            fprintf(stderr,"Selected: PL+0x%x cnt=%u (%d valid, %d unique vtables)\n",
-                    best_arr_off,best_arr_cnt,tc[bi].valid,tc[bi].unique);
-            fprintf(g_det,"SELECTED: PL+0x%x cnt=%u valid=%d unique=%d\n\n",
-                    best_arr_off,best_arr_cnt,tc[bi].valid,tc[bi].unique);
-        }
-    }
-
+/* M1 candidate storage */
+typedef struct {
+    uint64_t parent;
+    int world_off;
+    int arr_off;
     uint64_t arr_data;
-    memcpy(&arr_data,best_pl_buf+best_arr_off,8);
-    uint32_t arr_count=best_arr_cnt;
-    if(arr_count>MAX_ACTORS) arr_count=MAX_ACTORS;
+    uint32_t arr_cnt;
+} m1_cand_t;
 
-    fprintf(stderr,"PL=0x%llx (world+0x%x) arr_off=+0x%x count=%u candidates=%d\n",
-            (unsigned long long)best_pl,best_world_off,best_arr_off,arr_count,candidates);
-    fprintf(g_det,"PL=0x%llx (world+0x%x) arr_off=+0x%x count=%u arr_data=0x%llx\n\n",
-            (unsigned long long)best_pl,best_world_off,best_arr_off,arr_count,(unsigned long long)arr_data);
+#define MAX_M1 60
 
-    /* ---- read actors + vtables ---- */
-    fprintf(stderr,"Reading %u actors...\n",arr_count);
-    uint64_t *actors=calloc(arr_count,8);
-    uint64_t *vtabs=calloc(arr_count,8);
+/* Diversity scorer: returns unique vtable count for a TArray */
+static int score_diversity(uint64_t arr_data, uint32_t cnt, reg_t *mp, int nmp) {
+    int sn = cnt > 200 ? 200 : (int)cnt;
+    uint64_t *sp = calloc(sn, 8);
+    if (!mr(arr_data, sp, sn * 8)) { free(sp); return 0; }
 
-    mr(arr_data,actors,arr_count*8);
-
-    int valid_act=0, null_act=0;
-    for(uint32_t i=0;i<arr_count;i++){
-        if(!pp(actors[i])){null_act++;vtabs[i]=0;continue;}
-        uint64_t vt=0;
-        if(rp(actors[i],&vt)&&in_mp(vt,mpage,nmp)){
-            vtabs[i]=vt; valid_act++;
-        } else { vtabs[i]=0; null_act++; }
+    uint64_t uv[100]; int nuv = 0;
+    for (int i = 0; i < sn; i++) {
+        if (!pp(sp[i])) continue;
+        uint64_t vt = 0;
+        if (!rp(sp[i], &vt) || !in_mp(vt, mp, nmp)) continue;
+        bool dup = false;
+        for (int v = 0; v < nuv; v++) if (uv[v] == vt) { dup = true; break; }
+        if (!dup && nuv < 100) uv[nuv++] = vt;
     }
-    fprintf(stderr,"Valid actors: %d / %u (null/bad: %d)\n",valid_act,arr_count,null_act);
-    fprintf(g_det,"valid=%d null=%d\n\n",valid_act,null_act);
+    free(sp);
+    return nuv;
+}
 
-    /* ---- group by vtable ---- */
-    grp_t *groups=calloc(MAX_GROUPS,sizeof(grp_t));
-    int ngroups=0;
+/* Probe actors in a TArray for positions, diff for movement.
+   Returns number of movers found. */
+static int probe_array(const char *label, uint64_t arr_data, uint32_t arr_cnt,
+                       reg_t *mp, int nmp)
+{
+    uint32_t cnt = arr_cnt;
+    if (cnt > MAX_ACTORS) cnt = MAX_ACTORS;
 
-    for(uint32_t i=0;i<arr_count;i++){
-        if(!vtabs[i]) continue;
-        int found=-1;
-        for(int g=0;g<ngroups;g++)
-            if(groups[g].vt==vtabs[i]){found=g;break;}
-        if(found>=0){ groups[found].count++; }
-        else if(ngroups<MAX_GROUPS){
-            groups[ngroups]=(grp_t){vtabs[i],1,(int)i};
+    uint64_t *actors = calloc(cnt, 8);
+    uint64_t *vtabs = calloc(cnt, 8);
+    mr(arr_data, actors, cnt * 8);
+
+    int valid = 0, null_ct = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (!pp(actors[i])) { null_ct++; vtabs[i] = 0; continue; }
+        uint64_t vt = 0;
+        if (rp(actors[i], &vt) && in_mp(vt, mp, nmp)) {
+            vtabs[i] = vt; valid++;
+        } else { vtabs[i] = 0; null_ct++; }
+    }
+
+    fprintf(stderr, "  [%s] valid=%d null=%d\n", label, valid, null_ct);
+    fprintf(g_det, "\n=== SOURCE: %s ===\nvalid=%d null=%d\n", label, valid, null_ct);
+
+    /* group by vtable */
+    grp_t *groups = calloc(MAX_GROUPS, sizeof(grp_t));
+    int ngroups = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (!vtabs[i]) continue;
+        int f = -1;
+        for (int g = 0; g < ngroups; g++)
+            if (groups[g].vt == vtabs[i]) { f = g; break; }
+        if (f >= 0) groups[f].count++;
+        else if (ngroups < MAX_GROUPS) {
+            groups[ngroups] = (grp_t){vtabs[i], 1, (int)i};
             ngroups++;
         }
     }
-
-    for(int i=0;i<ngroups-1;i++)
-        for(int j=i+1;j<ngroups;j++)
-            if(groups[j].count>groups[i].count){
-                grp_t t=groups[i]; groups[i]=groups[j]; groups[j]=t;
+    for (int i = 0; i < ngroups - 1; i++)
+        for (int j = i + 1; j < ngroups; j++)
+            if (groups[j].count > groups[i].count) {
+                grp_t t = groups[i]; groups[i] = groups[j]; groups[j] = t;
             }
 
-    fprintf(stderr,"\n--- Top vtable groups ---\n");
-    fprintf(g_det,"--- VTABLE GROUPS (top 30) ---\n");
-    for(int g=0;g<ngroups&&g<30;g++){
-        fprintf(stderr,"  G%d: vt=0x%llx count=%d\n",
-                g,(unsigned long long)groups[g].vt,groups[g].count);
-        fprintf(g_det,"G%d: vt=0x%llx count=%d first_idx=%d\n",
-                g,(unsigned long long)groups[g].vt,groups[g].count,groups[g].first);
-    }
+    fprintf(g_det, "Groups: %d\n", ngroups);
+    for (int g = 0; g < ngroups && g < 20; g++)
+        fprintf(g_det, "  G%d: vt=0x%llx cnt=%d\n", g,
+                (unsigned long long)groups[g].vt, groups[g].count);
 
-    /* ---- probe groups for positions ---- */
-    fprintf(stderr,"\n--- Probing for positions ---\n");
-    fprintf(g_det,"\n--- POSITION PROBE ---\n");
-
+    /* probe for positions */
     #define ABUF_SZ  0x300
-    #define SBUF_SZ  0x200
+    #define SBUF_SZ  0x400
     #define MAX_SUBS 15
 
     typedef struct {
@@ -429,185 +230,374 @@ int main(void)
         struct { uint64_t addr; int aoff; int nhits; pos_t hits[10]; } subs[MAX_SUBS];
     } probe_t;
 
-    probe_t *probes=calloc(TOP_PROBE*PROBE_N,sizeof(probe_t));
-    int nprobes=0;
-    int groups_with_pos=0;
+    int max_probes = valid > 500 ? 500 : valid;
+    probe_t *probes = calloc(max_probes, sizeof(probe_t));
+    int nprobes = 0;
+    int groups_with_pos = 0;
 
-    for(int g=0;g<ngroups&&g<TOP_PROBE;g++){
-        int gpos=0;
-        int probed=0;
-        for(uint32_t i=0;i<arr_count&&probed<PROBE_N;i++){
-            if(vtabs[i]!=groups[g].vt) continue;
+    for (int g = 0; g < ngroups && g < 60; g++) {
+        int gpos = 0, probed = 0;
+        for (uint32_t i = 0; i < cnt && probed < PROBE_PER_GRP && nprobes < max_probes; i++) {
+            if (vtabs[i] != groups[g].vt) continue;
             probed++;
 
-            probe_t *pr=&probes[nprobes];
-            pr->grp=g;
-            pr->actor=actors[i];
+            probe_t *pr = &probes[nprobes];
+            pr->grp = g;
+            pr->actor = actors[i];
 
             uint8_t abuf[ABUF_SZ];
-            if(!mr(actors[i],abuf,ABUF_SZ)) continue;
+            if (!mr(actors[i], abuf, ABUF_SZ)) continue;
 
-            pr->direct_hits=scan_pos(abuf,ABUF_SZ,pr->direct,20,true);
+            pr->direct_hits = scan_pos(abuf, ABUF_SZ, pr->direct, 20, true);
 
-            pr->nsubs=0;
-            for(int off=0x80;off+8<=ABUF_SZ&&pr->nsubs<MAX_SUBS;off+=8){
+            pr->nsubs = 0;
+            for (int off = 0x80; off + 8 <= ABUF_SZ && pr->nsubs < MAX_SUBS; off += 8) {
                 uint64_t sub;
-                memcpy(&sub,abuf+off,8);
-                if(!pp(sub)||in_mp(sub,mpage,nmp)||sub==actors[i]) continue;
+                memcpy(&sub, abuf + off, 8);
+                if (!pp(sub) || in_mp(sub, mp, nmp) || sub == actors[i]) continue;
 
-                bool dup=false;
-                for(int s=0;s<pr->nsubs;s++) if(pr->subs[s].addr==sub){dup=true;break;}
-                if(dup) continue;
+                bool dup = false;
+                for (int s = 0; s < pr->nsubs; s++) if (pr->subs[s].addr == sub) { dup = true; break; }
+                if (dup) continue;
 
                 uint8_t sbuf[SBUF_SZ];
-                if(!mr(sub,sbuf,SBUF_SZ)) continue;
+                if (!mr(sub, sbuf, SBUF_SZ)) continue;
 
                 pos_t shits[10];
-                int sn=scan_pos(sbuf,SBUF_SZ,shits,10,true);
-                if(sn>0){
-                    int si=pr->nsubs++;
-                    pr->subs[si].addr=sub;
-                    pr->subs[si].aoff=off;
-                    pr->subs[si].nhits=sn;
-                    memcpy(pr->subs[si].hits,shits,sn*sizeof(pos_t));
+                int sn = scan_pos(sbuf, SBUF_SZ, shits, 10, true);
+                if (sn > 0) {
+                    int si = pr->nsubs++;
+                    pr->subs[si].addr = sub;
+                    pr->subs[si].aoff = off;
+                    pr->subs[si].nhits = sn;
+                    memcpy(pr->subs[si].hits, shits, sn * sizeof(pos_t));
                 }
             }
 
-            if(pr->direct_hits>0||pr->nsubs>0) gpos++;
+            if (pr->direct_hits > 0 || pr->nsubs > 0) gpos++;
             nprobes++;
         }
-        if(gpos>0){
+        if (gpos > 0) {
             groups_with_pos++;
-            fprintf(stderr,"  G%d (cnt=%d): %d/%d actors have positions\n",
-                    g,groups[g].count,gpos,probed);
-            fprintf(g_det,"\nG%d vt=0x%llx cnt=%d pos_actors=%d/%d\n",
-                    g,(unsigned long long)groups[g].vt,groups[g].count,gpos,probed);
-
-            for(int p=nprobes-probed;p<nprobes;p++){
-                probe_t *pr=&probes[p];
-                if(pr->direct_hits==0&&pr->nsubs==0) continue;
-                fprintf(g_det,"  actor 0x%llx:\n",(unsigned long long)pr->actor);
-                for(int h=0;h<pr->direct_hits;h++)
-                    fprintf(g_det,"    direct +0x%x %s(%.1f,%.1f,%.1f)\n",
-                            pr->direct[h].off,pr->direct[h].is_dbl?"dbl":"flt",
-                            pr->direct[h].x,pr->direct[h].y,pr->direct[h].z);
-                for(int s=0;s<pr->nsubs;s++){
-                    fprintf(g_det,"    sub 0x%llx (actor+0x%x):\n",
-                            (unsigned long long)pr->subs[s].addr,pr->subs[s].aoff);
-                    for(int h=0;h<pr->subs[s].nhits;h++)
-                        fprintf(g_det,"      +0x%x %s(%.1f,%.1f,%.1f)\n",
-                                pr->subs[s].hits[h].off,
-                                pr->subs[s].hits[h].is_dbl?"dbl":"flt",
-                                pr->subs[s].hits[h].x,pr->subs[s].hits[h].y,
-                                pr->subs[s].hits[h].z);
-                }
-            }
+            fprintf(g_det, "G%d vt=0x%llx cnt=%d pos=%d/%d\n",
+                    g, (unsigned long long)groups[g].vt, groups[g].count, gpos, probed);
         }
     }
 
-    fprintf(stderr,"\nGroups with positions: %d\n",groups_with_pos);
+    fprintf(stderr, "  [%s] groups=%d with_pos=%d probed=%d\n",
+            label, ngroups, groups_with_pos, nprobes);
 
-    /* ---- diff for movement (3 sec) ---- */
-    fprintf(stderr,"\n--- Diff (3 sec) — MUOVITI! ---\n");
-    fprintf(g_det,"\n--- DIFF ---\n");
-    sleep(3);
+    /* diff for movement (5 sec) */
+    fprintf(stderr, "  [%s] diffing (5s)...\n", label);
+    sleep(5);
 
-    int movers=0;
-    for(int p=0;p<nprobes;p++){
-        probe_t *pr=&probes[p];
-        if(pr->direct_hits==0&&pr->nsubs==0) continue;
+    int movers = 0;
+    for (int p = 0; p < nprobes; p++) {
+        probe_t *pr = &probes[p];
+        if (pr->direct_hits == 0 && pr->nsubs == 0) continue;
 
-        bool moved=false;
+        bool moved = false;
 
-        if(pr->direct_hits>0){
+        if (pr->direct_hits > 0) {
             uint8_t abuf[ABUF_SZ];
-            if(mr(pr->actor,abuf,ABUF_SZ)){
-                for(int h=0;h<pr->direct_hits;h++){
-                    pos_t *op=&pr->direct[h];
-                    double nx,ny,nz;
-                    if(op->is_dbl){
-                        memcpy(&nx,abuf+op->off,8);
-                        memcpy(&ny,abuf+op->off+8,8);
-                        memcpy(&nz,abuf+op->off+16,8);
+            if (mr(pr->actor, abuf, ABUF_SZ)) {
+                for (int h = 0; h < pr->direct_hits; h++) {
+                    pos_t *op = &pr->direct[h];
+                    double nx, ny, nz;
+                    if (op->is_dbl) {
+                        memcpy(&nx, abuf + op->off, 8);
+                        memcpy(&ny, abuf + op->off + 8, 8);
+                        memcpy(&nz, abuf + op->off + 16, 8);
                     } else {
-                        float fx,fy,fz;
-                        memcpy(&fx,abuf+op->off,4);
-                        memcpy(&fy,abuf+op->off+4,4);
-                        memcpy(&fz,abuf+op->off+8,4);
-                        nx=fx; ny=fy; nz=fz;
+                        float fx, fy, fz;
+                        memcpy(&fx, abuf + op->off, 4);
+                        memcpy(&fy, abuf + op->off + 4, 4);
+                        memcpy(&fz, abuf + op->off + 8, 4);
+                        nx = fx; ny = fy; nz = fz;
                     }
-                    double d=fabs(nx-op->x)+fabs(ny-op->y)+fabs(nz-op->z);
-                    if(d>1.0){
-                        moved=true;
-                        fprintf(g_det,"MOVED direct G%d actor=0x%llx +0x%x: "
+                    double d = fabs(nx - op->x) + fabs(ny - op->y) + fabs(nz - op->z);
+                    if (d > 1.0) {
+                        moved = true;
+                        fprintf(g_det, "MOVED direct G%d actor=0x%llx +0x%x: "
                                 "(%.1f,%.1f,%.1f)->(%.1f,%.1f,%.1f) d=%.1f\n",
-                                pr->grp,(unsigned long long)pr->actor,op->off,
-                                op->x,op->y,op->z,nx,ny,nz,d);
+                                pr->grp, (unsigned long long)pr->actor, op->off,
+                                op->x, op->y, op->z, nx, ny, nz, d);
                     }
                 }
             }
         }
 
-        for(int s=0;s<pr->nsubs;s++){
+        for (int s = 0; s < pr->nsubs; s++) {
             uint8_t sbuf[SBUF_SZ];
-            if(!mr(pr->subs[s].addr,sbuf,SBUF_SZ)) continue;
-            for(int h=0;h<pr->subs[s].nhits;h++){
-                pos_t *op=&pr->subs[s].hits[h];
-                double nx,ny,nz;
-                if(op->is_dbl){
-                    memcpy(&nx,sbuf+op->off,8);
-                    memcpy(&ny,sbuf+op->off+8,8);
-                    memcpy(&nz,sbuf+op->off+16,8);
+            if (!mr(pr->subs[s].addr, sbuf, SBUF_SZ)) continue;
+            for (int h = 0; h < pr->subs[s].nhits; h++) {
+                pos_t *op = &pr->subs[s].hits[h];
+                double nx, ny, nz;
+                if (op->is_dbl) {
+                    memcpy(&nx, sbuf + op->off, 8);
+                    memcpy(&ny, sbuf + op->off + 8, 8);
+                    memcpy(&nz, sbuf + op->off + 16, 8);
                 } else {
-                    float fx,fy,fz;
-                    memcpy(&fx,sbuf+op->off,4);
-                    memcpy(&fy,sbuf+op->off+4,4);
-                    memcpy(&fz,sbuf+op->off+8,4);
-                    nx=fx; ny=fy; nz=fz;
+                    float fx, fy, fz;
+                    memcpy(&fx, sbuf + op->off, 4);
+                    memcpy(&fy, sbuf + op->off + 4, 4);
+                    memcpy(&fz, sbuf + op->off + 8, 4);
+                    nx = fx; ny = fy; nz = fz;
                 }
-                double d=fabs(nx-op->x)+fabs(ny-op->y)+fabs(nz-op->z);
-                if(d>1.0){
-                    moved=true;
-                    fprintf(g_det,"MOVED sub G%d actor=0x%llx sub=0x%llx(+0x%x) +0x%x: "
+                double d = fabs(nx - op->x) + fabs(ny - op->y) + fabs(nz - op->z);
+                if (d > 1.0) {
+                    moved = true;
+                    fprintf(g_det, "MOVED sub G%d actor=0x%llx sub=0x%llx(+0x%x) +0x%x: "
                             "(%.1f,%.1f,%.1f)->(%.1f,%.1f,%.1f) d=%.1f\n",
-                            pr->grp,(unsigned long long)pr->actor,
-                            (unsigned long long)pr->subs[s].addr,pr->subs[s].aoff,
-                            op->off,op->x,op->y,op->z,nx,ny,nz,d);
+                            pr->grp, (unsigned long long)pr->actor,
+                            (unsigned long long)pr->subs[s].addr, pr->subs[s].aoff,
+                            op->off, op->x, op->y, op->z, nx, ny, nz, d);
                 }
             }
         }
 
-        if(moved){
+        if (moved) {
             movers++;
-            fprintf(stderr,"  *** MOVER: G%d actor=0x%llx (vt=0x%llx, grp_cnt=%d)\n",
-                    pr->grp,(unsigned long long)pr->actor,
-                    (unsigned long long)groups[pr->grp].vt,groups[pr->grp].count);
+            fprintf(stderr, "  *** MOVER: G%d actor=0x%llx vt=0x%llx (cnt=%d)\n",
+                    pr->grp, (unsigned long long)pr->actor,
+                    (unsigned long long)groups[pr->grp].vt, groups[pr->grp].count);
         }
     }
 
-    float yaw1=0; if(pc) rf(pc+0x320,&yaw1);
-    fprintf(stderr,"\nYaw: %.1f -> %.1f (delta=%.1f)\n",yaw0,yaw1,yaw1-yaw0);
-
-    /* ---- summary ---- */
-    fprintf(stderr,"\n=============================\n");
-    fprintf(stderr,"=== RISULTATO ===\n");
-    fprintf(stderr,"PL actors: %u (valid: %d)\n",arr_count,valid_act);
-    fprintf(stderr,"Vtable groups: %d\n",ngroups);
-    fprintf(stderr,"Groups with positions: %d\n",groups_with_pos);
-    fprintf(stderr,"MOVERS: %d\n",movers);
-    fprintf(stderr,"Yaw delta: %.1f\n",fabsf(yaw1-yaw0));
-    fprintf(stderr,"=============================\n");
-    fprintf(stderr,"Dettagli: %s\n",DETAIL_PATH);
-    fprintf(stderr,"Per mandare:\n");
-    fprintf(stderr,"  cat %s\n",DETAIL_PATH);
-    fprintf(stderr,"=============================\n");
-
-    fprintf(g_det,"\n--- SUMMARY ---\n");
-    fprintf(g_det,"actors=%u valid=%d groups=%d pos_groups=%d movers=%d\n",
-            arr_count,valid_act,ngroups,groups_with_pos,movers);
-    fprintf(g_det,"yaw: %.1f -> %.1f delta=%.1f\n",yaw0,yaw1,yaw1-yaw0);
+    fprintf(stderr, "  [%s] MOVERS: %d\n", label, movers);
+    fprintf(g_det, "MOVERS: %d\n", movers);
 
     free(actors); free(vtabs); free(groups); free(probes);
+    return movers;
+}
+
+/* ========== main ========== */
+int main(void)
+{
+    fprintf(stderr, "=== ojbs heapscan v6d — multi-source ===\n\n");
+    fprintf(stderr, "DEVI ESSERE IN PARTITA e MUOVERTI TANTO!\n");
+    fprintf(stderr, "Corri, salta, gira la visuale — NON stare fermo!\n");
+    fprintf(stderr, "Lo scanner parte tra %d secondi...\n\n", DELAY_SEC);
+    for (int s = DELAY_SEC; s > 0; s--) { fprintf(stderr, "\r  %d...  ", s); fflush(stderr); sleep(1); }
+    fprintf(stderr, "\r  VIA!    \n\n");
+
+    g_pid = find_pid("com.epicgames.fortnite");
+    if (!g_pid) { fprintf(stderr, "[!] Fortnite non trovato\n"); return 1; }
+
+    uint64_t mb = 0, msz = 0;
+    if (!find_module(MODULE_NAME, &mb, &msz)) { fprintf(stderr, "[!] modulo non trovato\n"); return 1; }
+
+    reg_t mpage[MAX_MOD_PAGES];
+    int nmp = collect_mod_pages(MODULE_NAME, mpage, MAX_MOD_PAGES);
+
+    g_det = fopen(DETAIL_PATH, "w");
+    if (!g_det) { fprintf(stderr, "[!] no file\n"); return 1; }
+    fprintf(g_det, "=== heapscan v6d multi-source ===\nPID:%d\n\n", g_pid);
+
+    /* ---- chain walk ---- */
+    uint64_t world = 0; rp(mb + GWORLD_RVA, &world);
+    if (!world) { fprintf(stderr, "[!] GWorld NULL — sei in partita?\n"); fclose(g_det); return 1; }
+
+    uint64_t gi = 0; rp(world + 0x170, &gi);
+    uint64_t lpd = 0; if (gi) rp(gi + 0x168, &lpd);
+    uint64_t lp0 = 0; if (lpd) rp(lpd, &lp0);
+    uint64_t pc = 0;  if (lp0) rp(lp0 + 0x20, &pc);
+    uint64_t pcm = 0; if (pc) rp(pc + 0x338, &pcm);
+    if (pcm && pp(pcm)) { float f = 0; rf(pcm + 0x15B0, &f); if (f < 30 || f > 150) pcm = 0; }
+
+    fprintf(stderr, "world=0x%llx pc=0x%llx pcm=0x%llx\n",
+            (unsigned long long)world, (unsigned long long)pc, (unsigned long long)pcm);
+    fprintf(g_det, "world=0x%llx pc=0x%llx pcm=0x%llx\n\n",
+            (unsigned long long)world, (unsigned long long)pc, (unsigned long long)pcm);
+
+    /* ---- dump PC hex for pawn search ---- */
+    if (pc) {
+        uint8_t pcbuf[0x600];
+        if (mr(pc, pcbuf, 0x600)) {
+            fprintf(g_det, "--- PC hex (0x600) ---\n");
+            for (int r = 0; r < 0x600 / 32; r++) hexline(g_det, pcbuf, r * 32);
+            fprintf(g_det, "\n");
+
+            fprintf(g_det, "--- PC pointer survey ---\n");
+            for (int off = 0; off + 8 <= 0x600; off += 8) {
+                uint64_t v;
+                memcpy(&v, pcbuf + off, 8);
+                if (!pp(v)) continue;
+                uint64_t vt = 0;
+                bool rok = rp(v, &vt);
+                bool mod = rok && in_mp(vt, mpage, nmp);
+                fprintf(g_det, "  PC+0x%03x: 0x%llx vt=%s\n",
+                        off, (unsigned long long)v, mod ? "mod" : (rok ? "heap" : "fail"));
+            }
+            fprintf(g_det, "\n");
+        }
+    }
+
+    /* ---- read UWorld, find ALL M1 candidates ---- */
+    uint8_t world_buf[0x800];
+    if (!mr(world, world_buf, 0x800)) {
+        fprintf(stderr, "[!] can't read UWorld\n"); fclose(g_det); return 1;
+    }
+
+    m1_cand_t m1[MAX_M1];
+    int nm1 = 0;
+
+    fprintf(g_det, "--- M1 CANDIDATES ---\n");
+    for (uint32_t wo = 0; wo + 8 <= 0x600; wo += 8) {
+        uint64_t cand;
+        memcpy(&cand, world_buf + wo, 8);
+        if (!pp(cand)) continue;
+
+        uint8_t lbuf[0x600];
+        if (!mr(cand, lbuf, 0x600)) continue;
+
+        for (int ao = 0; ao + 16 <= 0x600; ao += 8) {
+            uint64_t dptr; uint32_t cnt, cap;
+            memcpy(&dptr, lbuf + ao, 8);
+            memcpy(&cnt, lbuf + ao + 8, 4);
+            memcpy(&cap, lbuf + ao + 12, 4);
+            if (!pp(dptr) || cnt < 10 || cnt > 50000 || cap < cnt || cap > 100000) continue;
+
+            uint64_t elems[5];
+            if (!mr(dptr, elems, 40)) continue;
+            int v = 0;
+            for (int j = 0; j < 5; j++) if (pp(elems[j])) v++;
+            if (v < 3) continue;
+
+            fprintf(g_det, "  world+0x%x->0x%llx arr+0x%x cnt=%u cap=%u val=%d/5\n",
+                    wo, (unsigned long long)cand, ao, cnt, cap, v);
+
+            if (nm1 < MAX_M1) {
+                m1[nm1++] = (m1_cand_t){cand, (int)wo, ao, dptr, cnt};
+            }
+        }
+    }
+    fprintf(g_det, "Total M1 candidates: %d\n\n", nm1);
+    fprintf(stderr, "\nFound %d TArray candidates across %d UWorld children\n", nm1,
+            /* count unique parents */ ({
+                int up=0; uint64_t seen[20];
+                for(int i=0;i<nm1&&up<20;i++){
+                    bool f=false;
+                    for(int j=0;j<up;j++) if(seen[j]==m1[i].parent){f=true;break;}
+                    if(!f) seen[up++]=m1[i].parent;
+                }
+                up;
+            }));
+
+    if (nm1 == 0) {
+        fprintf(stderr, "[!] no TArray candidates found\n");
+        fclose(g_det); return 1;
+    }
+
+    /* ---- group candidates by parent, pick best per parent by diversity ---- */
+    typedef struct {
+        uint64_t parent;
+        int world_off;
+        int best_arr_off;
+        uint64_t best_arr_data;
+        uint32_t best_arr_cnt;
+        int best_diversity;
+    } source_t;
+
+    source_t sources[20]; int nsrc = 0;
+
+    for (int i = 0; i < nm1; i++) {
+        int si = -1;
+        for (int s = 0; s < nsrc; s++)
+            if (sources[s].parent == m1[i].parent) { si = s; break; }
+        if (si < 0 && nsrc < 20) {
+            si = nsrc++;
+            sources[si] = (source_t){m1[i].parent, m1[i].world_off, 0, 0, 0, 0};
+        }
+        if (si < 0) continue;
+
+        int div = score_diversity(m1[i].arr_data, m1[i].arr_cnt, mpage, nmp);
+        fprintf(g_det, "  world+0x%x arr+0x%x cnt=%u diversity=%d\n",
+                m1[i].world_off, m1[i].arr_off, m1[i].arr_cnt, div);
+
+        if (div > sources[si].best_diversity ||
+            (div == sources[si].best_diversity && m1[i].arr_cnt > sources[si].best_arr_cnt)) {
+            sources[si].best_arr_off = m1[i].arr_off;
+            sources[si].best_arr_data = m1[i].arr_data;
+            sources[si].best_arr_cnt = m1[i].arr_cnt;
+            sources[si].best_diversity = div;
+        }
+    }
+
+    /* sort sources by diversity descending */
+    for (int i = 0; i < nsrc - 1; i++)
+        for (int j = i + 1; j < nsrc; j++)
+            if (sources[j].best_diversity > sources[i].best_diversity) {
+                source_t t = sources[i]; sources[i] = sources[j]; sources[j] = t;
+            }
+
+    fprintf(stderr, "\n--- Sources (by diversity) ---\n");
+    fprintf(g_det, "\n--- SOURCES RANKED ---\n");
+    for (int s = 0; s < nsrc; s++) {
+        fprintf(stderr, "  S%d: world+0x%x arr+0x%x cnt=%u div=%d\n",
+                s, sources[s].world_off, sources[s].best_arr_off,
+                sources[s].best_arr_cnt, sources[s].best_diversity);
+        fprintf(g_det, "S%d: parent=0x%llx world+0x%x arr+0x%x cnt=%u div=%d\n",
+                s, (unsigned long long)sources[s].parent, sources[s].world_off,
+                sources[s].best_arr_off, sources[s].best_arr_cnt,
+                sources[s].best_diversity);
+    }
+
+    /* ---- probe top 3 sources ---- */
+    int total_movers = 0;
+    int probed_sources = 0;
+
+    for (int s = 0; s < nsrc && probed_sources < 3; s++) {
+        if (sources[s].best_diversity < 2) {
+            fprintf(stderr, "  S%d: diversity=%d, skipping\n", s, sources[s].best_diversity);
+            continue;
+        }
+        probed_sources++;
+
+        char label[64];
+        snprintf(label, sizeof(label), "S%d:w+0x%x/a+0x%x(d=%d)",
+                 s, sources[s].world_off, sources[s].best_arr_off,
+                 sources[s].best_diversity);
+
+        fprintf(stderr, "\n--- Probing %s cnt=%u ---\n", label, sources[s].best_arr_cnt);
+
+        int m = probe_array(label, sources[s].best_arr_data, sources[s].best_arr_cnt,
+                            mpage, nmp);
+        total_movers += m;
+    }
+
+    /* if no high-diversity source found, try the largest one anyway */
+    if (probed_sources == 0 && nsrc > 0) {
+        fprintf(stderr, "\nNo diverse sources, trying largest...\n");
+        /* find largest by count */
+        int best = 0;
+        for (int s = 1; s < nsrc; s++)
+            if (sources[s].best_arr_cnt > sources[best].best_arr_cnt) best = s;
+
+        char label[64];
+        snprintf(label, sizeof(label), "fallback:w+0x%x/a+0x%x",
+                 sources[best].world_off, sources[best].best_arr_off);
+
+        int m = probe_array(label, sources[best].best_arr_data, sources[best].best_arr_cnt,
+                            mpage, nmp);
+        total_movers += m;
+    }
+
+    /* ---- summary ---- */
+    fprintf(stderr, "\n=============================\n");
+    fprintf(stderr, "=== RISULTATO ===\n");
+    fprintf(stderr, "Sources found: %d (probed: %d)\n", nsrc, probed_sources);
+    fprintf(stderr, "TOTAL MOVERS: %d\n", total_movers);
+    fprintf(stderr, "=============================\n");
+    fprintf(stderr, "Dettagli: %s\n", DETAIL_PATH);
+    fprintf(stderr, "Per mandare:\n");
+    fprintf(stderr, "  cat %s\n", DETAIL_PATH);
+    fprintf(stderr, "=============================\n");
+
+    fprintf(g_det, "\n--- SUMMARY ---\n");
+    fprintf(g_det, "sources=%d probed=%d total_movers=%d\n",
+            nsrc, probed_sources, total_movers);
+
     fclose(g_det);
     return 0;
 }
