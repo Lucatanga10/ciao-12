@@ -1,5 +1,5 @@
 /*
- * ojbs heapscan v6f — global collect + single diff
+ * ojbs heapscan v6g — global collect + single diff + magnitude filter
  *
  * Phase 1: Find PL, score TArrays, extract dominant vtable.
  * Phase 2: Follow ALL G0 actors to cell-level TArrays.
@@ -252,6 +252,10 @@ static int diff_all(int diff_sec) {
             nx=fx; ny=fy; nz=fz;
         }
         if(!isfinite(nx)||!isfinite(ny)||!isfinite(nz)) continue;
+        /* reject freed/corrupted memory — same magnitude gate as store_pos */
+        double nm=sqrt(nx*nx+ny*ny+nz*nz);
+        if(nm<500||nm>5e6) continue;
+        if(fabs(nx)>5e5||fabs(ny)>5e5||fabs(nz)>5e5) continue;
         double d=fabs(nx-sp->x)+fabs(ny-sp->y)+fabs(nz-sp->z);
         if(d<1.0) continue;
         if(fabs(nx)<0.1&&fabs(ny)<0.1) continue;
@@ -319,7 +323,7 @@ static int diff_all(int diff_sec) {
 }
 
 int main(void) {
-    fprintf(stderr,"=== ojbs heapscan v6f — global collect ===\n\n");
+    fprintf(stderr,"=== ojbs heapscan v6g — global collect + mag filter ===\n\n");
     fprintf(stderr,"DEVI ESSERE IN PARTITA e MUOVERTI TANTO!\n");
     fprintf(stderr,"Corri, salta, gira — NON stare fermo!\n");
     fprintf(stderr,"Lo scanner parte tra %d secondi...\n\n",DELAY_SEC);
@@ -338,7 +342,7 @@ int main(void) {
 
     g_det=fopen(DETAIL_PATH,"w");
     if(!g_det){fprintf(stderr,"[!] no file\n");return 1;}
-    fprintf(g_det,"=== heapscan v6f global collect ===\nPID:%d\n\n",g_pid);
+    fprintf(g_det,"=== heapscan v6g global collect + mag filter ===\nPID:%d\n\n",g_pid);
 
     g_spos=calloc(MAX_SPOS,sizeof(spos_t));
     g_nspos=0;
