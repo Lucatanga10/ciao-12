@@ -543,7 +543,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
         } else if (chain_ok && ftransform_locked &&
             vec3_length(camera.position) < 1.0) {
             uint64_t pc_rc = 0;
-            mem_read_ptr(&ctx.target, controller + 0x1B0, &pc_rc);
+            mem_read_ptr(&ctx.target, controller + 0x100, &pc_rc);
             if (pc_rc != 0 && mem_ptr_plausible(pc_rc)) {
                 if (ftransform_is_float) {
                     float fxyz[3];
@@ -2719,7 +2719,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                 if (actor == 0) continue;
                                 if (!mem_ptr_plausible(actor)) continue;
                                 if (!mem_read_ptr(&ctx.target,
-                                        actor + 0x1B0, &rc)) {
+                                        actor + 0x100, &rc)) {
                                     continue;
                                 }
                                 if (rc == 0
@@ -2756,7 +2756,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                 ftransform_is_float = ft_float;
                                 ftransform_locked = true;
                                 mutable_off.aactor_root_component
-                                    = 0x1B0;
+                                    = 0x100;
                                 mutable_off.has_aactor_root_component
                                     = true;
                                 mutable_off.uscene_relative_location
@@ -2767,10 +2767,229 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     = ft_float;
                                 position_locked = true;
                                 fprintf(stderr,
-                                    "[dump] LOCKED rc=+0x1B0 "
+                                    "[dump] LOCKED rc=+0x100 "
                                     "loc=RC+0x%x %s\n",
                                     ft_consensus,
                                     ft_float ? "float" : "double");
+                            }
+
+                            /* --- MA vec3 autoscan via RC+0x100 --- */
+                            if (!position_locked) {
+                                fprintf(stderr,
+                                    "[dump] --- MA vec3 autoscan ---\n");
+                                #define MAS_N 20
+                                uint64_t mas_rc[MAS_N];
+                                int mas_count = 0;
+                                int mas_step = ma_num > 60
+                                    ? (ma_num / 20) : 3;
+                                for (int si = 3;
+                                     si < ma_num && mas_count < MAS_N;
+                                     si += mas_step) {
+                                    uint64_t sa = 0;
+                                    if (!mem_read_ptr(&ctx.target,
+                                            ma_data + (uint64_t)si * 8,
+                                            &sa))
+                                        continue;
+                                    if (sa == 0
+                                        || !mem_ptr_plausible(sa))
+                                        continue;
+                                    uint64_t sr = 0;
+                                    if (!mem_read_ptr(&ctx.target,
+                                            sa + 0x100, &sr))
+                                        continue;
+                                    if (sr == 0
+                                        || !mem_ptr_plausible(sr))
+                                        continue;
+                                    mas_rc[mas_count++] = sr;
+                                }
+                                fprintf(stderr,
+                                    "[dump] MAS: %d RCs via +0x100\n",
+                                    mas_count);
+                                if (mas_count >= 5) {
+                                    uint32_t best_off = 0;
+                                    int best_count = 0;
+                                    bool best_float = true;
+                                    /* float scan */
+                                    for (uint32_t lo = 0x40;
+                                         lo + 12 <= 0x600; lo += 4) {
+                                        vec3 pv[MAS_N];
+                                        int pc = 0;
+                                        for (int ri = 0;
+                                             ri < mas_count; ri++) {
+                                            float fv[3];
+                                            if (!mem_read(&ctx.target,
+                                                    mas_rc[ri] + lo,
+                                                    fv, 12))
+                                                continue;
+                                            vec3 p = vec3_make(
+                                                (double)fv[0],
+                                                (double)fv[1],
+                                                (double)fv[2]);
+                                            if (!vec3_finite(p))
+                                                continue;
+                                            if (!vec3_plausible(
+                                                    p, 2e7))
+                                                continue;
+                                            double len =
+                                                vec3_length(p);
+                                            if (len < 100.0
+                                                || len > 1e7)
+                                                continue;
+                                            int nz = 0;
+                                            if (fabs(p.x) > 10.0)
+                                                nz++;
+                                            if (fabs(p.y) > 10.0)
+                                                nz++;
+                                            if (fabs(p.z) > 10.0)
+                                                nz++;
+                                            if (nz < 2) continue;
+                                            pv[pc++] = p;
+                                        }
+                                        if (pc < 3) continue;
+                                        int diverse = 0;
+                                        for (int da = 0;
+                                             da < pc - 1
+                                             && diverse < 3; da++) {
+                                            for (int db = da + 1;
+                                                 db < pc; db++) {
+                                                vec3 dd = vec3_sub(
+                                                    pv[da], pv[db]);
+                                                if (vec3_length(dd)
+                                                    > 500.0) {
+                                                    diverse++;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (diverse >= 3
+                                            && pc > best_count) {
+                                            best_off = lo;
+                                            best_count = pc;
+                                            best_float = true;
+                                        }
+                                    }
+                                    /* double scan */
+                                    for (uint32_t lo = 0x40;
+                                         lo + 24 <= 0x600; lo += 8) {
+                                        vec3 pv[MAS_N];
+                                        int pc = 0;
+                                        for (int ri = 0;
+                                             ri < mas_count; ri++) {
+                                            double dv[3];
+                                            if (!mem_read(&ctx.target,
+                                                    mas_rc[ri] + lo,
+                                                    dv, 24))
+                                                continue;
+                                            vec3 p = vec3_make(
+                                                dv[0], dv[1], dv[2]);
+                                            if (!vec3_finite(p))
+                                                continue;
+                                            if (!vec3_plausible(
+                                                    p, 2e7))
+                                                continue;
+                                            double len =
+                                                vec3_length(p);
+                                            if (len < 100.0
+                                                || len > 1e7)
+                                                continue;
+                                            int nz = 0;
+                                            if (fabs(p.x) > 10.0)
+                                                nz++;
+                                            if (fabs(p.y) > 10.0)
+                                                nz++;
+                                            if (fabs(p.z) > 10.0)
+                                                nz++;
+                                            if (nz < 2) continue;
+                                            pv[pc++] = p;
+                                        }
+                                        if (pc < 3) continue;
+                                        int diverse = 0;
+                                        for (int da = 0;
+                                             da < pc - 1
+                                             && diverse < 3; da++) {
+                                            for (int db = da + 1;
+                                                 db < pc; db++) {
+                                                vec3 dd = vec3_sub(
+                                                    pv[da], pv[db]);
+                                                if (vec3_length(dd)
+                                                    > 500.0) {
+                                                    diverse++;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (diverse >= 3
+                                            && pc > best_count) {
+                                            best_off = lo;
+                                            best_count = pc;
+                                            best_float = false;
+                                        }
+                                    }
+                                    if (best_count >= 3) {
+                                        fprintf(stderr,
+                                            "[dump] MAS LOCKED: "
+                                            "RC+0x100 "
+                                            "loc=+0x%x %s "
+                                            "(%d/%d actors)\n",
+                                            best_off,
+                                            best_float
+                                                ? "float" : "double",
+                                            best_count, mas_count);
+                                        mutable_off
+                                            .aactor_root_component
+                                                = 0x100;
+                                        mutable_off
+                                            .has_aactor_root_component
+                                                = true;
+                                        mutable_off
+                                            .uscene_relative_location
+                                                = best_off;
+                                        mutable_off
+                                            .has_uscene_relative_location
+                                                = true;
+                                        mutable_off
+                                            .uscene_location_is_float
+                                                = best_float;
+                                        position_locked = true;
+                                        /* log a few sample positions */
+                                        for (int si = 0;
+                                             si < mas_count
+                                             && si < 3; si++) {
+                                            if (best_float) {
+                                                float sv[3];
+                                                mem_read(&ctx.target,
+                                                    mas_rc[si]
+                                                    + best_off,
+                                                    sv, 12);
+                                                fprintf(stderr,
+                                                    "[dump] MAS[%d] "
+                                                    "(%.0f,%.0f,"
+                                                    "%.0f)\n",
+                                                    si, (double)sv[0],
+                                                    (double)sv[1],
+                                                    (double)sv[2]);
+                                            } else {
+                                                double sv[3];
+                                                mem_read(&ctx.target,
+                                                    mas_rc[si]
+                                                    + best_off,
+                                                    sv, 24);
+                                                fprintf(stderr,
+                                                    "[dump] MAS[%d] "
+                                                    "(%.0f,%.0f,"
+                                                    "%.0f)\n",
+                                                    si, sv[0],
+                                                    sv[1], sv[2]);
+                                            }
+                                        }
+                                    } else {
+                                        fprintf(stderr,
+                                            "[dump] MAS: no "
+                                            "consistent offset "
+                                            "(best=%d at +0x%x)\n",
+                                            best_count, best_off);
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -2785,7 +3004,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         bool pc_fl = false;
                         vec3 pc_pos;
                         mem_read_ptr(&ctx.target,
-                                     controller + 0x1B0, &pc_rc);
+                                     controller + 0x100, &pc_rc);
                         if (pc_rc != 0 && mem_ptr_plausible(pc_rc)
                             && chain_find_ftransform_in_rc(
                                    &ctx, pc_rc, 0xC00,
@@ -2834,7 +3053,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         if (a == 0 || !mem_ptr_plausible(a))
                             continue;
                         mem_read_ptr(&ctx.target,
-                            a + 0x1B0, &r);
+                            a + 0x100, &r);
                         ds_act[ds_cnt] = a;
                         ds_rc[ds_cnt] = (r != 0
                             && mem_ptr_plausible(r)) ? r : 0;
