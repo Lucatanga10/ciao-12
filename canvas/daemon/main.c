@@ -4168,7 +4168,13 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                 ? 1e9
                 : options->max_meters * 100.0;
 
-            if (guobj_found) {
+            /* Primary: PlayerArray raw-pointer scan (no GUObjectArray) */
+            actor_count = chain_collect_via_playerarray(
+                &ctx, world, real_pawn, camera.position,
+                collect_dist, actors, OJBS_MAX_ACTORS);
+
+            /* Fallback chain */
+            if (actor_count == 0 && guobj_found) {
                 actor_count = chain_collect_via_guobj(
                     &ctx, world, guobj_objects,
                     guobj_item_size,
@@ -4179,40 +4185,30 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                     collect_dist,
                     actors, OJBS_MAX_ACTORS,
                     guobj_direct);
-                if (actor_count == 0 && match_actors_avail) {
-                    actor_count =
-                        chain_collect_actors_from_tarray(
-                            &ctx, match_tarray_obj + 0x140,
-                            self_pawn, camera.position,
-                            collect_dist,
-                            actors, OJBS_MAX_ACTORS);
-                }
-                if (actor_count == 0) {
-                    actor_count = chain_collect_actors(
-                        &ctx, world, real_pawn,
-                        camera.position,
+            }
+            if (actor_count == 0 && match_actors_avail) {
+                actor_count =
+                    chain_collect_actors_from_tarray(
+                        &ctx, match_tarray_obj + 0x140,
+                        self_pawn, camera.position,
                         collect_dist,
                         actors, OJBS_MAX_ACTORS);
-                }
-            } else if (match_actors_avail) {
-                actor_count = chain_collect_actors_from_tarray(
-                    &ctx, match_tarray_obj + 0x140,
-                    self_pawn, camera.position,
+            }
+            if (actor_count == 0) {
+                actor_count = chain_collect_actors(
+                    &ctx, world, real_pawn,
+                    camera.position,
                     collect_dist,
                     actors, OJBS_MAX_ACTORS);
-            } else if (levels_found) {
+            }
+            if (actor_count == 0 && levels_found) {
                 actor_count = chain_collect_actors_all_levels(
                     &ctx, world, levels_offset,
                     self_pawn, camera.position,
                     collect_dist,
                     actors, OJBS_MAX_ACTORS);
-            } else if (position_locked) {
-                actor_count = chain_collect_actors(
-                    &ctx, world, self_pawn,
-                    camera.position,
-                    collect_dist,
-                    actors, OJBS_MAX_ACTORS);
-            } else {
+            }
+            if (actor_count == 0) {
                 actor_count = chain_collect_actors(
                     &ctx, world, self_pawn,
                     camera.position,

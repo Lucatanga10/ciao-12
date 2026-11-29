@@ -172,4 +172,16 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
                             chain_actor *out, int capacity,
                             bool direct);
 
+/*
+ * Raccoglie player via PlayerArray (GS+0x138) scandendo ogni PlayerState
+ * per puntatori raw al pawn. Non dipende da GUObjectArray.
+ * Validazione stretta: solo ComponentToWorld e RelativeLocation.
+ */
+int chain_collect_via_playerarray(const chain_ctx *ctx,
+                                  uint64_t world,
+                                  uint64_t skip_actor,
+                                  vec3 camera_position,
+                                  double max_distance,
+                                  chain_actor *out, int capacity);
+
 #endif /* OJBS_CHAIN_H */

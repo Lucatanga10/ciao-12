@@ -1900,3 +1900,220 @@ int chain_collect_via_guobj(const chain_ctx *ctx,
 
     return count;
 }
+
+/* ------------------------------------------------------------------ */
+/* PlayerArray collection: raw pawn pointers, strict position only    */
+/* ------------------------------------------------------------------ */
+
+static bool pawn_position_strict(const chain_ctx *ctx, uint64_t actor,
+                                 vec3 *out)
+{
+    static const uint32_t rc_offs[] = {0x1B0, 0x100, 0x130};
+    int r;
+
+    for (r = 0; r < 3; r++) {
+        uint64_t root = 0;
+        if (!resolve_ptr_or_handle(ctx, actor + rc_offs[r], &root))
+            continue;
+        if (root == 0 || !mem_ptr_plausible(root))
+            continue;
+
+        /* ComponentToWorld.Translation at RC+0x110 (3 doubles) */
+        {
+            double ctw[3];
+            if (mem_read(&ctx->target, root + 0x110, ctw, sizeof(ctw))) {
+                vec3 p = vec3_make(ctw[0], ctw[1], ctw[2]);
+                int nz = (fabs(p.x) > 1.0) + (fabs(p.y) > 1.0)
+                       + (fabs(p.z) > 1.0);
+                if (vec3_finite(p)
+                    && vec3_plausible(p, OJBS_WORLD_LIMIT)
+                    && vec3_length(p) >= 100.0 && nz >= 2) {
+                    *out = p;
+                    return true;
+                }
+            }
+        }
+
+        /* RelativeLocation at RC+0x140 (3 doubles, UE5 LWC) */
+        {
+            double rl[3];
+            if (mem_read(&ctx->target, root + 0x140, rl, sizeof(rl))) {
+                vec3 p = vec3_make(rl[0], rl[1], rl[2]);
+                int nz = (fabs(p.x) > 1.0) + (fabs(p.y) > 1.0)
+                       + (fabs(p.z) > 1.0);
+                if (vec3_finite(p)
+                    && vec3_plausible(p, OJBS_WORLD_LIMIT)
+                    && vec3_length(p) >= 100.0 && nz >= 2) {
+                    *out = p;
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+int chain_collect_via_playerarray(const chain_ctx *ctx,
+                                  uint64_t world,
+                                  uint64_t skip_actor,
+                                  vec3 camera_position,
+                                  double max_distance,
+                                  chain_actor *out, int capacity)
+{
+    uint64_t gs = 0;
+    uint64_t pa_data = 0;
+    int32_t pa_num = 0;
+    int count = 0;
+    int i;
+
+    static uint32_t cached_off = 0;
+    static int pa_frame = 0;
+    pa_frame++;
+    int verbose = (pa_frame <= 5 || pa_frame % 300 == 0);
+
+    int ps_ok = 0, scan_hit = 0, cache_hit = 0;
+    uint32_t vote_off = 0;
+    int vote_count = 0;
+
+    if (ctx == NULL || ctx->off == NULL || out == NULL || capacity <= 0)
+        return 0;
+
+    /* world+0x270 = GameState */
+    if (!mem_read_ptr(&ctx->target, world + 0x270, &gs)) return 0;
+    if (gs == 0 || !mem_ptr_plausible(gs)) return 0;
+
+    /* GS+0x138 = PlayerArray TArray */
+    if (!chain_read_tarray(ctx, gs + 0x138, &pa_data, &pa_num))
+        return 0;
+    if (pa_num <= 0 || pa_num > 200) return 0;
+
+    for (i = 0; i < pa_num && count < capacity; i++) {
+        uint64_t ps = 0;
+        int got = 0;
+
+        if (!mem_read_ptr(&ctx->target,
+                          pa_data + (uint64_t)i * 8, &ps))
+            continue;
+        if (ps == 0 || !mem_ptr_plausible(ps)) continue;
+        ps_ok++;
+
+        /* fast path: cached pawn offset */
+        if (cached_off != 0) {
+            uint64_t pawn = 0;
+            if (mem_read_ptr(&ctx->target,
+                             ps + cached_off, &pawn)
+                && pawn != 0 && mem_ptr_plausible(pawn)
+                && pawn != skip_actor && pawn != ps) {
+                vec3 pos;
+                if (pawn_position_strict(ctx, pawn, &pos)) {
+                    int dup = 0;
+                    int j;
+                    for (j = 0; j < count; j++) {
+                        if (out[j].actor == pawn) { dup = 1; break; }
+                    }
+                    if (!dup) {
+                        double dist = vec3_length(
+                            vec3_sub(pos, camera_position));
+                        if (max_distance <= 0
+                            || dist <= max_distance) {
+                            out[count].actor = pawn;
+                            out[count].position = pos;
+                            out[count].distance = dist;
+                            count++;
+                        }
+                    }
+                    cache_hit++;
+                    got = 1;
+                }
+            }
+        }
+
+        /* slow path: scan PS for raw pawn pointer */
+        if (!got) {
+            uint8_t ps_buf[0x700];
+            uint32_t off;
+            if (!mem_read(&ctx->target, ps, ps_buf, sizeof(ps_buf)))
+                continue;
+
+            for (off = 0x100; off + 8 <= 0x700; off += 8) {
+                uint64_t val;
+                memcpy(&val, ps_buf + off, 8);
+                if (val == 0 || !mem_ptr_plausible(val)) continue;
+                if (val == skip_actor || val == ps || val == gs)
+                    continue;
+                if (!mem_looks_like_uobject(&ctx->target, val))
+                    continue;
+
+                vec3 pos;
+                if (!pawn_position_strict(ctx, val, &pos)) continue;
+
+                scan_hit++;
+
+                /* dedup */
+                {
+                    int dup = 0;
+                    int j;
+                    for (j = 0; j < count; j++) {
+                        if (out[j].actor == val) { dup = 1; break; }
+                    }
+                    if (!dup) {
+                        double dist = vec3_length(
+                            vec3_sub(pos, camera_position));
+                        if (max_distance <= 0
+                            || dist <= max_distance) {
+                            out[count].actor = val;
+                            out[count].position = pos;
+                            out[count].distance = dist;
+                            count++;
+                        }
+                    }
+                }
+
+                /* vote for this offset */
+                if (vote_off == off) {
+                    vote_count++;
+                } else if (vote_count == 0
+                           || vote_off == 0) {
+                    vote_off = off;
+                    vote_count = 1;
+                }
+
+                if (verbose && scan_hit <= 5) {
+                    fprintf(stderr,
+                        "[pa] PS[%d]+0x%x pawn=0x%llx "
+                        "pos=(%.0f,%.0f,%.0f)\n",
+                        i, off, (unsigned long long)val,
+                        pos.x, pos.y, pos.z);
+                }
+                got = 1;
+                break;
+            }
+        }
+    }
+
+    /* lock offset after enough votes */
+    if (cached_off == 0 && vote_count >= 3) {
+        cached_off = vote_off;
+        fprintf(stderr,
+            "[pa] locked pawn off: PS+0x%x (%d votes)\n",
+            cached_off, vote_count);
+    }
+    /* reset stale cache */
+    if (cached_off != 0 && cache_hit == 0
+        && scan_hit == 0 && pa_frame > 10) {
+        fprintf(stderr, "[pa] cache 0x%x stale, reset\n",
+                cached_off);
+        cached_off = 0;
+    }
+
+    if (verbose) {
+        fprintf(stderr,
+            "[pa] n=%d ok=%d scan=%d cache=%d "
+            "=> %d (off=0x%x)\n",
+            pa_num, ps_ok, scan_hit, cache_hit,
+            count, cached_off);
+    }
+
+    return count;
+}
