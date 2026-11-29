@@ -1,11 +1,8 @@
 /*
- * ojbs heapscan v6g — global collect + single diff + magnitude filter
+ * ojbs heapscan v7 — focused RootComponent scan
  *
- * Phase 1: Find PL, score TArrays, extract dominant vtable.
- * Phase 2: Follow ALL G0 actors to cell-level TArrays.
- *          Collect every position from every cell (no sleeping).
- * Phase 3: Sleep 5 seconds.
- * Phase 4: Re-read ALL collected positions, report movers.
+ * Only reads actor+0x1a0/+0x1a8 → sub+0x240 (canonical pawn position).
+ * One position per actor. Clean output for daemon integration.
  *
  * Build: aarch64-linux-gnu-gcc -static -O2 -std=c11 heapscan.c -lm -o heapscan
  */
@@ -27,13 +24,8 @@
 #define DETAIL_PATH   "/data/local/tmp/ojbs/heapscan_detail.txt"
 #define DELAY_SEC     15
 #define MAX_MOD_PAGES 512
-#define MAX_ACTORS    5000
-#define MAX_GROUPS    400
-#define PROBE_PER_GRP 50
-#define ABUF_SZ       0x500
-#define SBUF_SZ       0x500
-#define MAX_SUBS      15
-#define MAX_SPOS      50000
+#define MAX_ACTORS    6000
+#define MAX_PAWNS     10000
 
 static pid_t g_pid;
 static FILE *g_det;
@@ -95,17 +87,6 @@ static bool in_mp(uint64_t a, reg_t *mp, int nmp) {
     return false;
 }
 
-static bool looks_like_string(const uint8_t *buf, int off, int len) {
-    int printable=0, total=0;
-    int s=(off>16)?off-16:0;
-    int e=(off+28<len)?off+28:len;
-    for(int i=s;i<e;i++){
-        total++;
-        if((buf[i]>=0x20&&buf[i]<=0x7E)||buf[i]==0) printable++;
-    }
-    return total>0 && printable*100/total>65;
-}
-
 static int score_diversity(uint64_t arr_data, uint32_t cnt) {
     int sn=cnt>200?200:(int)cnt;
     uint64_t *sp=calloc(sn,8);
@@ -123,153 +104,98 @@ static int score_diversity(uint64_t arr_data, uint32_t cnt) {
     return nuv;
 }
 
-static void hexline(FILE *f, const uint8_t *b, int off) {
-    fprintf(f,"  +%03x: ",off);
-    for(int i=0;i<32;i++){fprintf(f,"%02x",b[off+i]);if(i%8==7)fprintf(f," ");}
-    fprintf(f,"\n");
-}
-
-typedef struct { uint64_t vt; int count; } grp_t;
-
 typedef struct {
     uint64_t actor;
     uint64_t sub;
-    uint32_t sub_off;
-    uint32_t pos_off;
-    uint8_t  is_dbl;
-    int8_t   cell;
     uint64_t vt;
+    int      cell;
+    int      sub_off;
     double   x, y, z;
-} spos_t;
+} pawn_t;
 
-static spos_t *g_spos;
-static int     g_nspos;
+static pawn_t *g_pawns;
+static int     g_npawns;
 
-static void store_pos(uint64_t actor, uint64_t sub, int sub_off, int pos_off,
-                      bool is_dbl, double x, double y, double z, int cell, uint64_t vt) {
-    if(g_nspos>=MAX_SPOS) return;
+static bool valid_pos(double x, double y, double z) {
+    if(!isfinite(x)||!isfinite(y)||!isfinite(z)) return false;
     double m=sqrt(x*x+y*y+z*z);
-    if(m<500||m>5e6) return;
+    if(m<500||m>5e6) return false;
     int big=(fabs(x)>50)+(fabs(y)>50)+(fabs(z)>50);
-    if(big<2) return;
-    g_spos[g_nspos++]=(spos_t){actor,sub,(uint32_t)sub_off,(uint32_t)pos_off,
-                               is_dbl?1:0,(int8_t)cell,vt,x,y,z};
+    return big>=2;
 }
 
-static void collect_array(const char *label, uint64_t arr_data, uint32_t arr_cnt, int cell_idx) {
+static void collect_pawns(const char *label, uint64_t arr_data, uint32_t arr_cnt, int cell_idx) {
     uint32_t cnt=arr_cnt;
     if(cnt>MAX_ACTORS) cnt=MAX_ACTORS;
 
     uint64_t *actors=calloc(cnt,8);
-    uint64_t *vtabs=calloc(cnt,8);
     mr(arr_data,actors,cnt*8);
 
-    int valid=0;
-    for(uint32_t i=0;i<cnt;i++){
-        if(!pp(actors[i])){vtabs[i]=0;continue;}
+    int found=0;
+    for(uint32_t i=0;i<cnt&&g_npawns<MAX_PAWNS;i++){
+        if(!pp(actors[i])) continue;
         uint64_t vt=0;
-        if(rp(actors[i],&vt)&&in_mp(vt,g_mp,g_nmp)){
-            vtabs[i]=vt; valid++;
-        } else vtabs[i]=0;
-    }
+        if(!rp(actors[i],&vt)||!in_mp(vt,g_mp,g_nmp)) continue;
 
-    grp_t groups[MAX_GROUPS]; int ngroups=0;
-    for(uint32_t i=0;i<cnt;i++){
-        if(!vtabs[i]) continue;
-        int f=-1;
-        for(int g=0;g<ngroups;g++) if(groups[g].vt==vtabs[i]){f=g;break;}
-        if(f>=0) groups[f].count++;
-        else if(ngroups<MAX_GROUPS) groups[ngroups++]=(grp_t){vtabs[i],1};
-    }
+        static const int rc_offs[]={0x1a0, 0x1a8};
+        for(int r=0;r<2;r++){
+            uint64_t sub=0;
+            if(!rp(actors[i]+rc_offs[r],&sub)) continue;
+            if(!pp(sub)||in_mp(sub,g_mp,g_nmp)||sub==actors[i]) continue;
 
-    fprintf(g_det,"[%s] valid=%d groups=%d\n",label,valid,ngroups);
-    fprintf(stderr,"  [%s] valid=%d groups=%d",label,valid,ngroups);
+            double pos[3];
+            if(!mr(sub+0x240,pos,24)) continue;
+            if(!valid_pos(pos[0],pos[1],pos[2])) continue;
 
-    int probed=0;
-    for(int g=0;g<ngroups&&g<60;g++){
-        int gp=0;
-        for(uint32_t i=0;i<cnt&&gp<PROBE_PER_GRP;i++){
-            if(vtabs[i]!=groups[g].vt) continue;
-            gp++;
-            uint8_t abuf[ABUF_SZ];
-            if(!mr(actors[i],abuf,ABUF_SZ)) continue;
-
-            for(int off=0;off+24<=ABUF_SZ;off+=8){
-                double x,y,z;
-                memcpy(&x,abuf+off,8); memcpy(&y,abuf+off+8,8); memcpy(&z,abuf+off+16,8);
-                if(isfinite(x)&&isfinite(y)&&isfinite(z)){
-                    if(!looks_like_string(abuf,off,ABUF_SZ))
-                        store_pos(actors[i],0,0,off,true,x,y,z,cell_idx,vtabs[i]);
-                }
+            bool dup=false;
+            for(int p=g_npawns-1;p>=0&&g_pawns[p].cell==cell_idx;p--){
+                if(g_pawns[p].actor==actors[i]){dup=true;break;}
             }
+            if(dup) break;
 
-            for(int soff=0x28;soff+8<=ABUF_SZ;soff+=8){
-                uint64_t sub; memcpy(&sub,abuf+soff,8);
-                if(!pp(sub)||in_mp(sub,g_mp,g_nmp)||sub==actors[i]) continue;
-                uint8_t sbuf[SBUF_SZ];
-                if(!mr(sub,sbuf,SBUF_SZ)) continue;
-                for(int poff=0;poff+24<=SBUF_SZ;poff+=8){
-                    double x,y,z;
-                    memcpy(&x,sbuf+poff,8); memcpy(&y,sbuf+poff+8,8); memcpy(&z,sbuf+poff+16,8);
-                    if(isfinite(x)&&isfinite(y)&&isfinite(z)){
-                        if(!looks_like_string(sbuf,poff,SBUF_SZ))
-                            store_pos(actors[i],sub,soff,poff,true,x,y,z,cell_idx,vtabs[i]);
-                    }
-                }
-            }
-            probed++;
+            g_pawns[g_npawns++]=(pawn_t){
+                actors[i], sub, vt, cell_idx, rc_offs[r],
+                pos[0], pos[1], pos[2]
+            };
+            found++;
+            break;
         }
     }
 
-    fprintf(stderr," stored=%d (total %d)\n",g_nspos,g_nspos);
-    free(actors); free(vtabs);
+    fprintf(g_det,"[%s] actors=%u pawns=%d (total %d)\n",label,cnt,found,g_npawns);
+    fprintf(stderr,"  [%s] actors=%u pawns=%d",label,cnt,found);
+    if(g_npawns>=MAX_PAWNS) fprintf(stderr," (CAP HIT)");
+    fprintf(stderr,"\n");
+    free(actors);
 }
 
-static int diff_all(int diff_sec) {
-    fprintf(stderr,"\n--- Diffing %d positions (%ds) ---\n",g_nspos,diff_sec);
+static int diff_pawns(int diff_sec) {
+    fprintf(stderr,"\n--- Diffing %d pawns (%ds) ---\n",g_npawns,diff_sec);
+    fprintf(g_det,"\n--- Diffing %d pawns (%ds) ---\n",g_npawns,diff_sec);
     sleep(diff_sec);
 
     typedef struct {
-        uint64_t actor; uint64_t sub; uint64_t vt;
-        int cell; int sub_off; int pos_off;
+        uint64_t actor, sub, vt;
+        int cell, sub_off;
         double ox,oy,oz, nx,ny,nz, delta;
     } mover_t;
 
-    mover_t *movers=calloc(5000,sizeof(mover_t));
+    mover_t *movers=calloc(MAX_PAWNS,sizeof(mover_t));
     int nmov=0;
 
-    for(int i=0;i<g_nspos;i++){
-        spos_t *sp=&g_spos[i];
-        uint64_t base=sp->sub ? sp->sub : sp->actor;
-        double nx,ny,nz;
-        uint8_t buf[24];
-        if(!mr(base+sp->pos_off,buf,24)) continue;
-        if(sp->is_dbl){
-            memcpy(&nx,buf,8); memcpy(&ny,buf+8,8); memcpy(&nz,buf+16,8);
-        } else {
-            float fx,fy,fz;
-            memcpy(&fx,buf,4); memcpy(&fy,buf+4,4); memcpy(&fz,buf+8,4);
-            nx=fx; ny=fy; nz=fz;
-        }
-        if(!isfinite(nx)||!isfinite(ny)||!isfinite(nz)) continue;
-        /* reject freed/corrupted memory — same magnitude gate as store_pos */
-        double nm=sqrt(nx*nx+ny*ny+nz*nz);
-        if(nm<500||nm>5e6) continue;
-        if(fabs(nx)>5e5||fabs(ny)>5e5||fabs(nz)>5e5) continue;
-        double d=fabs(nx-sp->x)+fabs(ny-sp->y)+fabs(nz-sp->z);
-        if(d<1.0) continue;
-        if(fabs(nx)<0.1&&fabs(ny)<0.1) continue;
+    for(int i=0;i<g_npawns;i++){
+        pawn_t *pw=&g_pawns[i];
+        double pos[3];
+        if(!mr(pw->sub+0x240,pos,24)) continue;
+        if(!valid_pos(pos[0],pos[1],pos[2])) continue;
 
-        bool dup=false;
-        for(int m=0;m<nmov;m++){
-            if(movers[m].sub==base && movers[m].pos_off==sp->pos_off){dup=true;break;}
-        }
-        if(dup) continue;
-        if(nmov<5000){
-            movers[nmov++]=(mover_t){sp->actor,sp->sub,sp->vt,sp->cell,
-                                     (int)sp->sub_off,(int)sp->pos_off,
-                                     sp->x,sp->y,sp->z,nx,ny,nz,d};
-        }
+        double d=fabs(pos[0]-pw->x)+fabs(pos[1]-pw->y)+fabs(pos[2]-pw->z);
+        if(d<10.0) continue;
+
+        movers[nmov++]=(mover_t){
+            pw->actor, pw->sub, pw->vt, pw->cell, pw->sub_off,
+            pw->x, pw->y, pw->z, pos[0], pos[1], pos[2], d
+        };
     }
 
     for(int i=0;i<nmov-1;i++)
@@ -278,34 +204,22 @@ static int diff_all(int diff_sec) {
                 mover_t t=movers[i]; movers[i]=movers[j]; movers[j]=t;
             }
 
-    fprintf(stderr,"\n=== MOVERS: %d (deduplicated) ===\n",nmov);
+    fprintf(stderr,"\n=== MOVERS: %d (pawn-only, canonical +0x240) ===\n",nmov);
     fprintf(g_det,"\n=== MOVERS: %d ===\n",nmov);
 
-    uint64_t seen_actors[200]; int nseen=0;
-    int unique_actors=0;
-
-    for(int m=0;m<nmov&&m<100;m++){
+    for(int m=0;m<nmov;m++){
         mover_t *mv=&movers[m];
-        bool sa=false;
-        for(int s=0;s<nseen;s++) if(seen_actors[s]==mv->actor){sa=true;break;}
-        if(!sa&&nseen<200){seen_actors[nseen++]=mv->actor;unique_actors++;}
-
-        fprintf(g_det,"  cell=%d actor=0x%llx vt=0x%llx",
-                mv->cell,(unsigned long long)mv->actor,(unsigned long long)mv->vt);
-        if(mv->sub)
-            fprintf(g_det," sub=0x%llx(+0x%x)",(unsigned long long)mv->sub,mv->sub_off);
-        fprintf(g_det," +0x%x: (%.1f,%.1f,%.1f)->(%.1f,%.1f,%.1f) d=%.1f\n",
-                mv->pos_off,mv->ox,mv->oy,mv->oz,mv->nx,mv->ny,mv->nz,mv->delta);
-
-        if(m<30)
-            fprintf(stderr,"  cell=%d vt=0x%llx %s+0x%x: (%.0f,%.0f,%.0f)->(%.0f,%.0f,%.0f) d=%.0f\n",
-                    mv->cell,(unsigned long long)mv->vt,
-                    mv->sub?"sub":"dir",mv->pos_off,
+        fprintf(g_det,"  cell=%d actor=0x%llx vt=0x%llx sub=0x%llx(+0x%x) "
+                      "(%.1f,%.1f,%.1f)->(%.1f,%.1f,%.1f) d=%.1f\n",
+                mv->cell,(unsigned long long)mv->actor,
+                (unsigned long long)mv->vt,(unsigned long long)mv->sub,
+                mv->sub_off,
+                mv->ox,mv->oy,mv->oz,mv->nx,mv->ny,mv->nz,mv->delta);
+        if(m<40)
+            fprintf(stderr,"  cell=%d vt=0x%llx +0x%x (%.0f,%.0f,%.0f)->(%.0f,%.0f,%.0f) d=%.0f\n",
+                    mv->cell,(unsigned long long)mv->vt,mv->sub_off,
                     mv->ox,mv->oy,mv->oz,mv->nx,mv->ny,mv->nz,mv->delta);
     }
-
-    fprintf(stderr,"\nUnique moving actors: %d\n",unique_actors);
-    fprintf(g_det,"Unique moving actors: %d\n",unique_actors);
 
     uint64_t mvt[100]; int mvc[100]; int nmvt=0;
     for(int m=0;m<nmov;m++){
@@ -315,15 +229,57 @@ static int diff_all(int diff_sec) {
         else if(nmvt<100){mvt[nmvt]=movers[m].vt;mvc[nmvt]=1;nmvt++;}
     }
     fprintf(g_det,"\nMover vtable summary:\n");
-    for(int v=0;v<nmvt;v++)
+    fprintf(stderr,"\nMover vtable summary:\n");
+    for(int v=0;v<nmvt;v++){
         fprintf(g_det,"  vt=0x%llx moves=%d\n",(unsigned long long)mvt[v],mvc[v]);
+        fprintf(stderr,"  vt=0x%llx moves=%d\n",(unsigned long long)mvt[v],mvc[v]);
+    }
+
+    /* per-cell pawn census */
+    fprintf(g_det,"\nPawn census per cell:\n");
+    fprintf(stderr,"\nPawn census per cell:\n");
+    int max_cell=-1;
+    for(int i=0;i<g_npawns;i++) if(g_pawns[i].cell>max_cell) max_cell=g_pawns[i].cell;
+    for(int c=-1;c<=max_cell;c++){
+        int total=0,moved=0;
+        for(int i=0;i<g_npawns;i++){
+            if(g_pawns[i].cell!=c) continue;
+            total++;
+            for(int m=0;m<nmov;m++){
+                if(movers[m].actor==g_pawns[i].actor){moved++;break;}
+            }
+        }
+        if(total>0){
+            const char *cn=(c<0)?"PL":"cell";
+            fprintf(g_det,"  %s%s%d: %d pawns, %d moved\n",
+                    cn,c<0?"":"",c<0?0:c,total,moved);
+            fprintf(stderr,"  %s%s%d: %d pawns, %d moved\n",
+                    cn,c<0?"":"",c<0?0:c,total,moved);
+        }
+    }
+
+    /* vtable distribution of ALL pawns (not just movers) */
+    fprintf(g_det,"\nAll-pawn vtable distribution:\n");
+    uint64_t avt[200]; int avc[200]; int navt=0;
+    for(int i=0;i<g_npawns;i++){
+        int f=-1;
+        for(int v=0;v<navt;v++) if(avt[v]==g_pawns[i].vt){f=v;break;}
+        if(f>=0) avc[f]++;
+        else if(navt<200){avt[navt]=g_pawns[i].vt;avc[navt]=1;navt++;}
+    }
+    for(int i=0;i<navt-1;i++)
+        for(int j=i+1;j<navt;j++)
+            if(avc[j]>avc[i]){uint64_t tv=avt[i];avt[i]=avt[j];avt[j]=tv;
+                              int tc=avc[i];avc[i]=avc[j];avc[j]=tc;}
+    for(int v=0;v<navt&&v<30;v++)
+        fprintf(g_det,"  vt=0x%llx count=%d\n",(unsigned long long)avt[v],avc[v]);
 
     free(movers);
     return nmov;
 }
 
 int main(void) {
-    fprintf(stderr,"=== ojbs heapscan v6g — global collect + mag filter ===\n\n");
+    fprintf(stderr,"=== ojbs heapscan v7 — focused RootComponent scan ===\n\n");
     fprintf(stderr,"DEVI ESSERE IN PARTITA e MUOVERTI TANTO!\n");
     fprintf(stderr,"Corri, salta, gira — NON stare fermo!\n");
     fprintf(stderr,"Lo scanner parte tra %d secondi...\n\n",DELAY_SEC);
@@ -342,10 +298,10 @@ int main(void) {
 
     g_det=fopen(DETAIL_PATH,"w");
     if(!g_det){fprintf(stderr,"[!] no file\n");return 1;}
-    fprintf(g_det,"=== heapscan v6g global collect + mag filter ===\nPID:%d\n\n",g_pid);
+    fprintf(g_det,"=== heapscan v7 focused RC scan ===\nPID:%d\n\n",g_pid);
 
-    g_spos=calloc(MAX_SPOS,sizeof(spos_t));
-    g_nspos=0;
+    g_pawns=calloc(MAX_PAWNS,sizeof(pawn_t));
+    g_npawns=0;
 
     uint64_t world=0; rp(mb+GWORLD_RVA,&world);
     if(!world){fprintf(stderr,"[!] GWorld NULL\n");fclose(g_det);return 1;}
@@ -466,15 +422,15 @@ int main(void) {
     fprintf(stderr,"Dom vtable: 0x%llx cnt=%d\n\n",(unsigned long long)dom_vt,dom_cnt);
     fprintf(g_det,"Dom vtable: 0x%llx cnt=%d\n\n",(unsigned long long)dom_vt,dom_cnt);
 
-    /* ---- Collect PL actors ---- */
-    fprintf(stderr,"--- Collecting PL actors ---\n");
+    /* ---- Collect PL pawns ---- */
+    fprintf(stderr,"--- Collecting pawns (RC+0x240 only) ---\n");
     {
         char label[64];
         snprintf(label,sizeof(label),"PL+0x%x(d=%d)",pl_arrs[best].off,pl_arrs[best].div);
-        collect_array(label,pl_arrs[best].data,pl_arrs[best].cnt,-1);
+        collect_pawns(label,pl_arrs[best].data,pl_arrs[best].cnt,-1);
     }
 
-    /* ---- Collect G0 (streaming cell) actors ---- */
+    /* ---- Follow G0 (streaming cell) actors ---- */
     if(!dom_vt||dom_cnt<5){
         fprintf(stderr,"No dominant class (cnt=%d), skipping cells\n",dom_cnt);
         goto do_diff;
@@ -530,7 +486,7 @@ int main(void) {
                 fprintf(stderr,"\n  CELL %d: %s cnt=%u\n",cells_found,label,tcnt);
                 fprintf(g_det,"\nCELL %d: %s cnt=%u\n",cells_found,label,tcnt);
 
-                collect_array(label,dptr,tcnt,cells_found);
+                collect_pawns(label,dptr,tcnt,cells_found);
                 cells_found++;
                 goto next_g0;
             }
@@ -538,7 +494,7 @@ int main(void) {
         next_g0:;
     }
 
-    /* ---- Phase 3: 2-hop fallback ---- */
+    /* ---- 2-hop fallback ---- */
     if(cells_found<3){
         fprintf(stderr,"\n--- 2-hop fallback ---\n");
         for(int gi=0;gi<ng0&&gi<10&&cells_found<10;gi++){
@@ -568,7 +524,7 @@ int main(void) {
                         if(div<3) continue;
                         char label[80];
                         snprintf(label,sizeof(label),"cell2h_%d(d=%d)",cells_found,div);
-                        collect_array(label,dptr,tcnt,cells_found);
+                        collect_pawns(label,dptr,tcnt,cells_found);
                         cells_found++;
                         goto next_g0_2h;
                     }
@@ -580,22 +536,22 @@ int main(void) {
 
     do_diff:
     fprintf(stderr,"\n=============================\n");
-    fprintf(stderr,"Collected: %d positions from %d cells\n",g_nspos,cells_found);
-    fprintf(g_det,"\nCollected: %d positions from %d cells\n",g_nspos,cells_found);
+    fprintf(stderr,"Collected: %d pawns from %d cells\n",g_npawns,cells_found);
+    fprintf(g_det,"\nCollected: %d pawns from %d cells\n",g_npawns,cells_found);
 
-    int nmov=diff_all(5);
+    int nmov=diff_pawns(5);
 
     fprintf(stderr,"\n=============================\n");
     fprintf(stderr,"=== RISULTATO ===\n");
-    fprintf(stderr,"Celle: %d | Posizioni: %d | Movers: %d\n",cells_found,g_nspos,nmov);
+    fprintf(stderr,"Celle: %d | Pawns: %d | Movers: %d\n",cells_found,g_npawns,nmov);
     fprintf(stderr,"=============================\n");
     fprintf(stderr,"Dettagli: %s\n",DETAIL_PATH);
     fprintf(stderr,"Per mandare:\n  cat %s\n",DETAIL_PATH);
 
     fprintf(g_det,"\n--- SUMMARY ---\n");
-    fprintf(g_det,"cells=%d positions=%d movers=%d\n",cells_found,g_nspos,nmov);
+    fprintf(g_det,"cells=%d pawns=%d movers=%d\n",cells_found,g_npawns,nmov);
 
-    free(g_spos);
+    free(g_pawns);
     fclose(g_det);
     return 0;
 }
