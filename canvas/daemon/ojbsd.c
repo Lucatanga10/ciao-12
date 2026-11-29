@@ -854,6 +854,14 @@ int main(void)
     signal(SIGPIPE, SIG_IGN);
 
     fprintf(stderr, "=== ojbsd v1 ===\n");
+    fprintf(stderr, "Apri Fortnite e entra in partita!\n");
+    fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
+    for (int s = 10; s > 0; s--) {
+        fprintf(stderr, "\r  %d...  ", s);
+        fflush(stderr);
+        sleep(1);
+    }
+    fprintf(stderr, "\r  VIA!    \n\n");
 
     while (g_run) {
         fprintf(stderr, "\ncerco Fortnite...\n");
