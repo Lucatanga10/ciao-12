@@ -184,45 +184,112 @@ int main(void)
     /* ---- find PL + actor TArray ---- */
     fprintf(stderr,"\n--- Finding actor array ---\n");
 
+    uint8_t world_buf[0x800];
+    if(!mr(world,world_buf,0x800)){
+        fprintf(stderr,"[!] can't read UWorld\n");fclose(g_det);return 1;
+    }
+    fprintf(g_det,"--- UWorld hex (0x200) ---\n");
+    for(int r=0;r<0x200/32;r++) hexline(g_det,world_buf,r*32);
+    fprintf(g_det,"\n");
+
     uint64_t best_pl=0;
     int best_arr_off=-1;
     uint32_t best_arr_cnt=0;
     uint8_t best_pl_buf[0x600];
+    int best_world_off=0;
+    int candidates=0;
 
-    for(uint32_t wo=0x20;wo<=0x80;wo+=8){
-        uint64_t cand=0;
-        if(!rp(world+wo,&cand)||!pp(cand)) continue;
-        uint64_t vt=0;
-        if(!rp(cand,&vt)||!in_mp(vt,mpage,nmp)) continue;
+    /* METHOD 1: UWorld -> pointer -> object with large TArray */
+    for(uint32_t wo=0;wo+8<=0x600;wo+=8){
+        uint64_t cand;
+        memcpy(&cand,world_buf+wo,8);
+        if(!pp(cand)) continue;
 
         uint8_t lbuf[0x600];
         if(!mr(cand,lbuf,0x600)) continue;
 
-        for(int ao=0x40;ao+16<=0x600;ao+=8){
+        for(int ao=0;ao+16<=0x600;ao+=8){
             uint64_t dptr; uint32_t cnt,cap;
             memcpy(&dptr,lbuf+ao,8);
             memcpy(&cnt,lbuf+ao+8,4);
             memcpy(&cap,lbuf+ao+12,4);
-            if(!pp(dptr)||cnt<50||cnt>50000||cap<cnt||cap>100000) continue;
+            if(!pp(dptr)||cnt<10||cnt>50000||cap<cnt||cap>100000) continue;
 
-            uint64_t elems[8];
-            if(!mr(dptr,elems,64)) continue;
+            uint64_t elems[5];
+            if(!mr(dptr,elems,40)) continue;
             int valid=0;
-            for(int j=0;j<8;j++) if(pp(elems[j])) valid++;
-            if(valid<6) continue;
+            for(int j=0;j<5;j++) if(pp(elems[j])) valid++;
+            if(valid<3) continue;
+
+            candidates++;
+            fprintf(g_det,"  M1: world+0x%x->0x%llx arr+0x%x cnt=%u cap=%u valid=%d/5\n",
+                    wo,(unsigned long long)cand,ao,cnt,cap,valid);
 
             if(cnt>best_arr_cnt){
-                best_pl=cand;
-                best_arr_off=ao;
-                best_arr_cnt=cnt;
+                best_pl=cand; best_arr_off=ao; best_arr_cnt=cnt;
+                best_world_off=wo;
                 memcpy(best_pl_buf,lbuf,0x600);
             }
         }
     }
 
+    /* METHOD 2: UWorld -> TArray<ULevel*> -> Levels[0] -> actor array */
     if(!best_pl){
-        fprintf(stderr,"[!] actor array non trovato — sei in partita?\n");
-        fprintf(g_det,"[!] no actor array found\n");
+        fprintf(g_det,"\n  M1 failed, trying M2 (Levels TArray)...\n");
+        for(uint32_t wo=0;wo+16<=0x600;wo+=8){
+            uint64_t dptr; uint32_t cnt,cap;
+            memcpy(&dptr,world_buf+wo,8);
+            memcpy(&cnt,world_buf+wo+8,4);
+            memcpy(&cap,world_buf+wo+12,4);
+            if(!pp(dptr)||cnt<1||cnt>200||cap<cnt||cap>500) continue;
+
+            uint64_t lev0=0;
+            if(!rp(dptr,&lev0)||!pp(lev0)) continue;
+
+            uint8_t lbuf[0x600];
+            if(!mr(lev0,lbuf,0x600)) continue;
+
+            for(int ao=0;ao+16<=0x600;ao+=8){
+                uint64_t ad; uint32_t ac,acap;
+                memcpy(&ad,lbuf+ao,8);
+                memcpy(&ac,lbuf+ao+8,4);
+                memcpy(&acap,lbuf+ao+12,4);
+                if(!pp(ad)||ac<10||ac>50000||acap<ac||acap>100000) continue;
+
+                uint64_t elems[5];
+                if(!mr(ad,elems,40)) continue;
+                int valid=0;
+                for(int j=0;j<5;j++) if(pp(elems[j])) valid++;
+                if(valid<3) continue;
+
+                candidates++;
+                fprintf(g_det,"  M2: world+0x%x->levels[0]=0x%llx arr+0x%x cnt=%u\n",
+                        wo,(unsigned long long)lev0,ao,ac);
+
+                if(ac>best_arr_cnt){
+                    best_pl=lev0; best_arr_off=ao; best_arr_cnt=ac;
+                    best_world_off=wo;
+                    memcpy(best_pl_buf,lbuf,0x600);
+                }
+            }
+        }
+    }
+
+    /* METHOD 3: scan UWorld pointers for ANY readable object, dump stats */
+    if(!best_pl){
+        fprintf(g_det,"\n  M2 failed. UWorld pointer survey:\n");
+        for(uint32_t wo=0;wo+8<=0x400;wo+=8){
+            uint64_t v;
+            memcpy(&v,world_buf+wo,8);
+            if(!pp(v)) continue;
+            uint64_t vt=0;
+            bool rok=rp(v,&vt);
+            bool mod=rok&&in_mp(vt,mpage,nmp);
+            fprintf(g_det,"  +0x%03x: 0x%llx read=%d modvt=%d\n",
+                    wo,(unsigned long long)v,rok,mod);
+        }
+        fprintf(stderr,"[!] actor array non trovato — dettagli nel file\n");
+        fprintf(g_det,"\n[!] no actor array found after M1+M2+survey\n");
         fclose(g_det); return 1;
     }
 
@@ -231,10 +298,10 @@ int main(void)
     uint32_t arr_count=best_arr_cnt;
     if(arr_count>MAX_ACTORS) arr_count=MAX_ACTORS;
 
-    fprintf(stderr,"PL=0x%llx arr_off=+0x%x count=%u\n",
-            (unsigned long long)best_pl,best_arr_off,arr_count);
-    fprintf(g_det,"PL=0x%llx arr_off=+0x%x count=%u arr_data=0x%llx\n\n",
-            (unsigned long long)best_pl,best_arr_off,arr_count,(unsigned long long)arr_data);
+    fprintf(stderr,"PL=0x%llx (world+0x%x) arr_off=+0x%x count=%u candidates=%d\n",
+            (unsigned long long)best_pl,best_world_off,best_arr_off,arr_count,candidates);
+    fprintf(g_det,"PL=0x%llx (world+0x%x) arr_off=+0x%x count=%u arr_data=0x%llx\n\n",
+            (unsigned long long)best_pl,best_world_off,best_arr_off,arr_count,(unsigned long long)arr_data);
 
     /* ---- read actors + vtables ---- */
     fprintf(stderr,"Reading %u actors...\n",arr_count);
