@@ -1,8 +1,8 @@
 /*
- * ojbs heapscan v7b — broad scan, one position per actor
+ * ojbs heapscan v8 — multi-pos per actor, best-cell follow
  *
- * Scans all sub-offsets and position offsets like v6g, but stores
- * only ONE position per actor (first valid hit). No overlapping reads.
+ * Stores up to 5 positions per actor (different sub/offset combos).
+ * Cell follow picks highest-diversity TArray per G0, not first match.
  * Magnitude filter on both collect and diff.
  *
  * Build: aarch64-linux-gnu-gcc -static -O2 -std=c11 heapscan.c -lm -o heapscan
@@ -182,28 +182,33 @@ static void collect_pawns(const char *label, uint64_t arr_data, uint32_t arr_cnt
         uint8_t abuf[ABUF_SZ];
         if(!mr(actors[i],abuf,ABUF_SZ)) continue;
 
-        bool got=false;
+        int actor_hits=0;
 
-        for(int soff=0x28;soff+8<=ABUF_SZ&&!got;soff+=8){
+        for(int soff=0x28;soff+8<=ABUF_SZ&&actor_hits<5&&g_npawns<MAX_PAWNS;soff+=8){
             uint64_t sub; memcpy(&sub,abuf+soff,8);
             if(!pp(sub)||in_mp(sub,g_mp,g_nmp)||sub==actors[i]) continue;
 
             uint8_t sbuf[SBUF_SZ];
             if(!mr(sub,sbuf,SBUF_SZ)) continue;
 
-            for(int poff=0;poff+24<=SBUF_SZ;poff+=8){
+            for(int poff=0;poff+24<=SBUF_SZ&&actor_hits<5;poff+=8){
                 if(looks_like_string(sbuf,poff,SBUF_SZ)) continue;
                 double x,y,z;
                 memcpy(&x,sbuf+poff,8); memcpy(&y,sbuf+poff+8,8); memcpy(&z,sbuf+poff+16,8);
                 if(!valid_pos(x,y,z)) continue;
+
+                bool dup=false;
+                for(int d=g_npawns-1;d>=0&&g_pawns[d].actor==actors[i];d--){
+                    if(g_pawns[d].sub==sub&&g_pawns[d].pos_off==(uint16_t)poff){dup=true;break;}
+                }
+                if(dup) continue;
 
                 g_pawns[g_npawns++]=(pawn_t){
                     actors[i], sub, vtabs[i], cell_idx,
                     (uint16_t)soff, (uint16_t)poff, x, y, z
                 };
                 found++;
-                got=true;
-                break;
+                actor_hits++;
             }
         }
     }
@@ -266,6 +271,16 @@ static int diff_pawns(int diff_sec) {
                     mv->sub_off,mv->pos_off,
                     mv->ox,mv->oy,mv->oz,mv->nx,mv->ny,mv->nz,mv->delta);
     }
+
+    /* unique mover actors */
+    uint64_t uact[500]; int nuact=0;
+    for(int m=0;m<nmov;m++){
+        bool f=false;
+        for(int u=0;u<nuact;u++) if(uact[u]==movers[m].actor){f=true;break;}
+        if(!f&&nuact<500) uact[nuact++]=movers[m].actor;
+    }
+    fprintf(stderr,"  (%d unique actors)\n",nuact);
+    fprintf(g_det,"  (%d unique actors)\n",nuact);
 
     /* vtable summary of movers */
     uint64_t mvt[100]; int mvc[100]; int nmvt=0;
@@ -340,7 +355,7 @@ static int diff_pawns(int diff_sec) {
 }
 
 int main(void) {
-    fprintf(stderr,"=== ojbs heapscan v7b — broad scan, 1 pos/actor ===\n\n");
+    fprintf(stderr,"=== ojbs heapscan v8 — multi-pos per actor ===\n\n");
     fprintf(stderr,"DEVI ESSERE IN PARTITA e MUOVERTI TANTO!\n");
     fprintf(stderr,"Corri, salta, gira — NON stare fermo!\n");
     fprintf(stderr,"Lo scanner parte tra %d secondi...\n\n",DELAY_SEC);
@@ -360,7 +375,7 @@ int main(void) {
 
     g_det=fopen(DETAIL_PATH,"w");
     if(!g_det){fprintf(stderr,"[!] no file\n");return 1;}
-    fprintf(g_det,"=== heapscan v7b broad scan 1pos/actor ===\nPID:%d\n\n",g_pid);
+    fprintf(g_det,"=== heapscan v8 multi-pos per actor ===\nPID:%d\n\n",g_pid);
 
     g_pawns=calloc(MAX_PAWNS,sizeof(pawn_t));
     g_npawns=0;
@@ -485,7 +500,7 @@ int main(void) {
     fprintf(g_det,"Dom vtable: 0x%llx cnt=%d\n\n",(unsigned long long)dom_vt,dom_cnt);
 
     /* ---- Collect PL pawns ---- */
-    fprintf(stderr,"--- Collecting pawns (broad, 1 per actor) ---\n");
+    fprintf(stderr,"--- Collecting pawns (multi-pos, 5 per actor max) ---\n");
     {
         char label[64];
         snprintf(label,sizeof(label),"PL+0x%x(d=%d)",pl_arrs[best].off,pl_arrs[best].div);
@@ -515,9 +530,13 @@ int main(void) {
     fprintf(g_det,"\n--- G0 actors: %d ---\n",ng0);
 
     int cells_found=0;
+    uint64_t cell_dptrs[200]; int n_cdp=0;
+
     for(int gi=0;gi<ng0&&gi<50;gi++){
         uint8_t abuf[0x600];
         if(!mr(g0_list[gi],abuf,0x600)) continue;
+
+        int b_off=-1,b_tao=-1,b_div=0; uint32_t b_cnt=0; uint64_t b_dptr=0;
 
         for(int off=0x20;off+8<=0x600;off+=8){
             uint64_t ptr; memcpy(&ptr,abuf+off,8);
@@ -533,6 +552,10 @@ int main(void) {
                 memcpy(&tcap,tbuf+tao+12,4);
                 if(!pp(dptr)||tcnt<15||tcnt>50000||tcap<tcnt||tcap>100000) continue;
 
+                bool cdp=false;
+                for(int c=0;c<n_cdp;c++) if(cell_dptrs[c]==dptr){cdp=true;break;}
+                if(cdp) continue;
+
                 uint64_t elems[5];
                 if(!mr(dptr,elems,40)) continue;
                 int v=0; for(int j=0;j<5;j++) if(pp(elems[j])) v++;
@@ -541,19 +564,22 @@ int main(void) {
                 int div=score_diversity(dptr,tcnt);
                 if(div<3) continue;
 
-                char label[80];
-                snprintf(label,sizeof(label),"cell%d(G0[%d]+0x%x->+0x%x,d=%d)",
-                         cells_found,gi,off,tao,div);
-
-                fprintf(stderr,"\n  CELL %d: %s cnt=%u\n",cells_found,label,tcnt);
-                fprintf(g_det,"\nCELL %d: %s cnt=%u\n",cells_found,label,tcnt);
-
-                collect_pawns(label,dptr,tcnt,cells_found);
-                cells_found++;
-                goto next_g0;
+                if(div>b_div||(div==b_div&&tcnt>b_cnt)){
+                    b_off=off; b_tao=tao; b_div=div; b_cnt=tcnt; b_dptr=dptr;
+                }
             }
         }
-        next_g0:;
+
+        if(b_off>=0&&n_cdp<200){
+            cell_dptrs[n_cdp++]=b_dptr;
+            char label[80];
+            snprintf(label,sizeof(label),"cell%d(G0[%d]+0x%x->+0x%x,d=%d)",
+                     cells_found,gi,b_off,b_tao,b_div);
+            fprintf(stderr,"\n  CELL %d: %s cnt=%u\n",cells_found,label,b_cnt);
+            fprintf(g_det,"\nCELL %d: %s cnt=%u\n",cells_found,label,b_cnt);
+            collect_pawns(label,b_dptr,b_cnt,cells_found);
+            cells_found++;
+        }
     }
 
     /* ---- 2-hop fallback ---- */
@@ -578,12 +604,16 @@ int main(void) {
                         memcpy(&tcnt,h2+tao+8,4);
                         memcpy(&tcap,h2+tao+12,4);
                         if(!pp(dptr)||tcnt<15||tcnt>50000||tcap<tcnt||tcap>100000) continue;
+                        bool cdp=false;
+                        for(int c=0;c<n_cdp;c++) if(cell_dptrs[c]==dptr){cdp=true;break;}
+                        if(cdp) continue;
                         uint64_t elems[3];
                         if(!mr(dptr,elems,24)) continue;
                         int v=0; for(int j=0;j<3;j++) if(pp(elems[j])) v++;
                         if(v<2) continue;
                         int div=score_diversity(dptr,tcnt);
                         if(div<3) continue;
+                        if(n_cdp<200) cell_dptrs[n_cdp++]=dptr;
                         char label[80];
                         snprintf(label,sizeof(label),"cell2h_%d(d=%d)",cells_found,div);
                         collect_pawns(label,dptr,tcnt,cells_found);
