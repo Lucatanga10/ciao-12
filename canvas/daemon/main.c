@@ -1693,84 +1693,222 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                         mutable_off.uscene_location_is_float
                             = pawn_loc_float;
 
-                        /* cross-ref: find same position as
-                           doubles in the same RC — that's
-                           ComponentToWorld.Translation,
-                           which works on ALL SceneComponents */
-                        uint64_t prc = 0;
-                        mem_read_ptr(&ctx.target,
-                            real_pawn + pawn_rc_off, &prc);
-                        if (prc != 0
-                            && mem_ptr_plausible(prc)) {
-                            float pfv[3] = {0};
-                            mem_read(&ctx.target,
-                                prc + pawn_loc_off,
-                                pfv, 12);
-                            double need_mag =
-                                fabs((double)pfv[0])
-                                + fabs((double)pfv[1])
-                                + fabs((double)pfv[2]);
-                            if (need_mag > 50.0) {
-                                #define CTW_SZ 0x2000
-                                static uint8_t ctw_buf[CTW_SZ];
-                                if (mem_read(&ctx.target,
-                                        prc, ctw_buf,
-                                        CTW_SZ)) {
-                                    uint32_t ctw_off = 0;
-                                    bool ctw_found = false;
-                                    for (uint32_t co = 0;
-                                         co + 24 <= CTW_SZ;
-                                         co += 8) {
-                                        double dv[3];
-                                        memcpy(dv,
-                                            ctw_buf + co,
-                                            24);
-                                        if (fabs(dv[0]
-                                            - (double)pfv[0])
-                                            > 1.0)
+                    }
+                }
+
+                /* --- SDK RC FTransform: resolve pawn+0x1B0
+                   handle, find ComponentToWorld.Translation,
+                   verify on match actors --- */
+                if (real_pawn != 0) {
+                    uint64_t p1b0 = 0;
+                    mem_read(&ctx.target,
+                        real_pawn + 0x1B0, &p1b0, 8);
+                    uint64_t sdk_rc = 0;
+                    if (p1b0 != 0
+                        && mem_ptr_plausible(p1b0)) {
+                        sdk_rc = p1b0;
+                    } else if (guobj_found && p1b0 != 0) {
+                        uint32_t hlo =
+                            (uint32_t)(p1b0 & 0xFFFFFFFF);
+                        uint32_t hhi =
+                            (uint32_t)(p1b0 >> 32);
+                        if (hlo >= 2 && hlo <= 500000
+                            && hhi == hlo) {
+                            uint64_t hr = 0;
+                            if (chain_resolve_fobjectptr(
+                                    &ctx, guobj_objects,
+                                    guobj_item_size,
+                                    p1b0, &hr, guobj_direct)
+                                && hr != 0
+                                && mem_ptr_plausible(hr))
+                                sdk_rc = hr;
+                        }
+                    }
+                    if (sdk_rc != 0) {
+                        fprintf(stderr,
+                            "[dump] pawn+0x1B0=0x%llx "
+                            "-> RC 0x%llx\n",
+                            (unsigned long long)p1b0,
+                            (unsigned long long)sdk_rc);
+                        uint32_t ft_off = 0;
+                        bool ft_fl = false;
+                        vec3 ft_pos = {0};
+                        if (chain_find_ftransform_in_rc(
+                                &ctx, sdk_rc, 0x2000,
+                                &ft_off, &ft_fl, &ft_pos)) {
+                            fprintf(stderr,
+                                "[dump] CTW@+0x%x %s "
+                                "(%.0f,%.0f,%.0f)\n",
+                                ft_off,
+                                ft_fl ? "flt" : "dbl",
+                                ft_pos.x, ft_pos.y,
+                                ft_pos.z);
+                            int vok = 0;
+                            if (match_actors_avail) {
+                                uint64_t vd = 0;
+                                int32_t vn = 0;
+                                if (chain_read_tarray(&ctx,
+                                        match_tarray_obj
+                                            + 0x140,
+                                        &vd, &vn)
+                                    && vn > 5) {
+                                    int vs = vn / 10;
+                                    if (vs < 1) vs = 1;
+                                    for (int vi = 0;
+                                         vi < vn
+                                         && vok < 8;
+                                         vi += vs) {
+                                        uint64_t ma = 0;
+                                        if (!mem_read_ptr(
+                                                &ctx.target,
+                                                vd + (uint64_t)
+                                                    vi * 8,
+                                                &ma))
                                             continue;
-                                        if (fabs(dv[1]
-                                            - (double)pfv[1])
-                                            > 1.0)
+                                        if (ma == 0)
                                             continue;
-                                        if (fabs(dv[2]
-                                            - (double)pfv[2])
-                                            > 1.0)
-                                            continue;
-                                        if (co == pawn_loc_off)
-                                            continue;
-                                        ctw_off = co;
-                                        ctw_found = true;
-                                        fprintf(stderr,
-                                            "[dump] CTW@RC+"
-                                            "0x%x dbl "
-                                            "(%.0f,%.0f,"
-                                            "%.0f)\n",
-                                            co, dv[0],
-                                            dv[1], dv[2]);
-                                        break;
-                                    }
-                                    if (ctw_found) {
-                                        fprintf(stderr,
-                                            "[dump] CTW: "
-                                            "override to "
-                                            "RC=0x1B0 "
-                                            "loc=+0x%x "
-                                            "double\n",
-                                            ctw_off);
-                                        mutable_off
-                                          .aactor_root_component
-                                            = 0x1B0;
-                                        mutable_off
-                                          .uscene_relative_location
-                                            = ctw_off;
-                                        mutable_off
-                                          .uscene_location_is_float
-                                            = false;
+                                        if (!mem_ptr_plausible(
+                                                ma)) {
+                                            uint32_t ml =
+                                                (uint32_t)(
+                                                    ma & 0xFFFFFFFF);
+                                            uint32_t mh =
+                                                (uint32_t)(
+                                                    ma >> 32);
+                                            if (guobj_found
+                                                && ml >= 2
+                                                && ml <= 500000
+                                                && mh == ml) {
+                                                uint64_t mr = 0;
+                                                if (chain_resolve_fobjectptr(
+                                                        &ctx,
+                                                        guobj_objects,
+                                                        guobj_item_size,
+                                                        ma, &mr,
+                                                        guobj_direct)
+                                                    && mr != 0
+                                                    && mem_ptr_plausible(
+                                                        mr))
+                                                    ma = mr;
+                                                else
+                                                    continue;
+                                            } else
+                                                continue;
+                                        }
+                                        uint64_t mrc = 0;
+                                        uint64_t mrc_raw = 0;
+                                        mem_read(&ctx.target,
+                                            ma + 0x1B0,
+                                            &mrc_raw, 8);
+                                        if (mrc_raw != 0
+                                            && mem_ptr_plausible(
+                                                mrc_raw)) {
+                                            mrc = mrc_raw;
+                                        } else if (guobj_found
+                                            && mrc_raw != 0) {
+                                            uint32_t rl =
+                                                (uint32_t)(
+                                                    mrc_raw
+                                                    & 0xFFFFFFFF);
+                                            uint32_t rh =
+                                                (uint32_t)(
+                                                    mrc_raw >> 32);
+                                            if (rl >= 2
+                                                && rl <= 500000
+                                                && rh == rl) {
+                                                uint64_t rr = 0;
+                                                if (chain_resolve_fobjectptr(
+                                                        &ctx,
+                                                        guobj_objects,
+                                                        guobj_item_size,
+                                                        mrc_raw,
+                                                        &rr,
+                                                        guobj_direct)
+                                                    && rr != 0
+                                                    && mem_ptr_plausible(
+                                                        rr))
+                                                    mrc = rr;
+                                            }
+                                        }
+                                        if (mrc == 0) continue;
+                                        vec3 vp = {0};
+                                        bool vp_ok = false;
+                                        if (ft_fl) {
+                                            float rf[3];
+                                            if (mem_read(
+                                                    &ctx.target,
+                                                    mrc + ft_off,
+                                                    rf, 12)) {
+                                                vp = vec3_make(
+                                                    (double)rf[0],
+                                                    (double)rf[1],
+                                                    (double)rf[2]);
+                                                vp_ok = true;
+                                            }
+                                        } else {
+                                            double rd[3];
+                                            if (mem_read(
+                                                    &ctx.target,
+                                                    mrc + ft_off,
+                                                    rd, 24)) {
+                                                vp = vec3_make(
+                                                    rd[0], rd[1],
+                                                    rd[2]);
+                                                vp_ok = true;
+                                            }
+                                        }
+                                        if (vp_ok
+                                            && vec3_plausible(
+                                                vp, 2e7)
+                                            && vec3_length(vp)
+                                                > 100.0) {
+                                            if (vok < 3)
+                                                fprintf(stderr,
+                                                    "[dump] CTW "
+                                                    "v[%d] "
+                                                    "(%.0f,%.0f,"
+                                                    "%.0f)\n",
+                                                    vi,
+                                                    vp.x, vp.y,
+                                                    vp.z);
+                                            vok++;
+                                        }
                                     }
                                 }
                             }
+                            if (vok >= 2) {
+                                fprintf(stderr,
+                                    "[dump] CTW LOCKED "
+                                    "rc=0x1B0 loc=+0x%x "
+                                    "%s (%d verified)\n",
+                                    ft_off,
+                                    ft_fl ? "flt" : "dbl",
+                                    vok);
+                                mutable_off
+                                    .aactor_root_component
+                                    = 0x1B0;
+                                mutable_off
+                                    .uscene_relative_location
+                                    = ft_off;
+                                mutable_off
+                                    .uscene_location_is_float
+                                    = ft_fl;
+                            } else {
+                                fprintf(stderr,
+                                    "[dump] CTW: %d "
+                                    "verified (need 2)\n",
+                                    vok);
+                            }
+                        } else {
+                            fprintf(stderr,
+                                "[dump] CTW: no FTransform "
+                                "in SDK RC\n");
                         }
+                    } else {
+                        fprintf(stderr,
+                            "[dump] CTW: pawn+0x1B0=0x%llx "
+                            "unresolvable\n",
+                            (unsigned long long)p1b0);
                     }
                 }
 
