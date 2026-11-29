@@ -1692,6 +1692,85 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                             = pawn_loc_off;
                         mutable_off.uscene_location_is_float
                             = pawn_loc_float;
+
+                        /* cross-ref: find same position as
+                           doubles in the same RC — that's
+                           ComponentToWorld.Translation,
+                           which works on ALL SceneComponents */
+                        uint64_t prc = 0;
+                        mem_read_ptr(&ctx.target,
+                            real_pawn + pawn_rc_off, &prc);
+                        if (prc != 0
+                            && mem_ptr_plausible(prc)) {
+                            float pfv[3] = {0};
+                            mem_read(&ctx.target,
+                                prc + pawn_loc_off,
+                                pfv, 12);
+                            double need_mag =
+                                fabs((double)pfv[0])
+                                + fabs((double)pfv[1])
+                                + fabs((double)pfv[2]);
+                            if (need_mag > 50.0) {
+                                #define CTW_SZ 0x2000
+                                static uint8_t ctw_buf[CTW_SZ];
+                                if (mem_read(&ctx.target,
+                                        prc, ctw_buf,
+                                        CTW_SZ)) {
+                                    uint32_t ctw_off = 0;
+                                    bool ctw_found = false;
+                                    for (uint32_t co = 0;
+                                         co + 24 <= CTW_SZ;
+                                         co += 8) {
+                                        double dv[3];
+                                        memcpy(dv,
+                                            ctw_buf + co,
+                                            24);
+                                        if (fabs(dv[0]
+                                            - (double)pfv[0])
+                                            > 1.0)
+                                            continue;
+                                        if (fabs(dv[1]
+                                            - (double)pfv[1])
+                                            > 1.0)
+                                            continue;
+                                        if (fabs(dv[2]
+                                            - (double)pfv[2])
+                                            > 1.0)
+                                            continue;
+                                        if (co == pawn_loc_off)
+                                            continue;
+                                        ctw_off = co;
+                                        ctw_found = true;
+                                        fprintf(stderr,
+                                            "[dump] CTW@RC+"
+                                            "0x%x dbl "
+                                            "(%.0f,%.0f,"
+                                            "%.0f)\n",
+                                            co, dv[0],
+                                            dv[1], dv[2]);
+                                        break;
+                                    }
+                                    if (ctw_found) {
+                                        fprintf(stderr,
+                                            "[dump] CTW: "
+                                            "override to "
+                                            "RC=0x1B0 "
+                                            "loc=+0x%x "
+                                            "double\n",
+                                            ctw_off);
+                                        mutable_off
+                                          .aactor_root_component
+                                            = 0x1B0;
+                                        mutable_off
+                                          .uscene_relative_location
+                                            = ctw_off;
+                                        mutable_off
+                                          .uscene_location_is_float
+                                            = false;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2774,7 +2853,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                             }
 
                             /* --- MA vec3 autoscan via RC+0x100 --- */
-                            if (!position_locked) {
+                            {
                                 fprintf(stderr,
                                     "[dump] --- MA vec3 autoscan ---\n");
                                 #define MAS_N 20
@@ -2811,7 +2890,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     bool best_float = true;
                                     /* float scan */
                                     for (uint32_t lo = 0x40;
-                                         lo + 12 <= 0x600; lo += 4) {
+                                         lo + 12 <= 0xC00; lo += 4) {
                                         vec3 pv[MAS_N];
                                         int pc = 0;
                                         for (int ri = 0;
@@ -2870,7 +2949,7 @@ static int run_live(const cli_options *options, const ue_offsets *off)
                                     }
                                     /* double scan */
                                     for (uint32_t lo = 0x40;
-                                         lo + 24 <= 0x600; lo += 8) {
+                                         lo + 24 <= 0xC00; lo += 8) {
                                         vec3 pv[MAS_N];
                                         int pc = 0;
                                         for (int ri = 0;
