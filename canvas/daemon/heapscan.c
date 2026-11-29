@@ -1,7 +1,8 @@
 /*
- * ojbs heapscan v4 — float position probe
- * Exhaustive float+double scan on PC fields, manager 0xE0 elements,
- * and PlayerState array. 2-sec diff on everything.
+ * ojbs heapscan v5 — tight position monitor
+ * Reads specific PC-chain targets repeatedly (20x over 3 sec)
+ * to find which positions actually MOVE with the player.
+ * Also scans PCM for camera position.
  *
  * Build: aarch64-linux-gnu-gcc -static -O2 -std=c11 heapscan.c -lm -o heapscan
  * Run:   su -c "/data/local/tmp/ojbs/heapscan"
@@ -16,6 +17,7 @@
 #include <math.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <time.h>
 #include <sys/uio.h>
 
 #define MODULE_NAME   "libUnreal.so"
@@ -23,9 +25,8 @@
 #define DETAIL_PATH   "/data/local/tmp/ojbs/heapscan_detail.txt"
 #define DELAY_SEC     10
 #define MAX_MOD_PAGES 512
-#define MAX_REGIONS   8192
-#define SCAN_BUF      (4*1024*1024)
-#define MAX_SNAP      600
+#define N_SAMPLES     20
+#define SAMPLE_MS     150
 
 static pid_t g_pid;
 static FILE *g_det;
@@ -35,7 +36,6 @@ static bool mr(uint64_t a, void *b, size_t l) {
     return process_vm_readv(g_pid,&loc,1,&rem,1,0)==(ssize_t)l;
 }
 static bool rp(uint64_t a, uint64_t *o) { *o=0; return mr(a,o,8); }
-static bool r32(uint64_t a, uint32_t *o) { *o=0; return mr(a,o,4); }
 static bool rf(uint64_t a, float *o) { *o=0; return mr(a,o,4); }
 static bool pp(uint64_t p) { return p>0x100000ULL && p<0x7fffffffffffULL && (p&0xFFFFFF)!=0; }
 
@@ -80,64 +80,9 @@ static int collect_mod_pages(const char *nm, reg_t *o, int mx) {
     fclose(f); return n;
 }
 
-static int collect_heap(reg_t *o, int mx) {
-    char p[64]; snprintf(p,sizeof(p),"/proc/%d/maps",g_pid);
-    FILE *f=fopen(p,"r"); if(!f) return 0;
-    int n=0; char l[512];
-    while(fgets(l,sizeof(l),f)&&n<mx){
-        uint64_t lo,hi; char pm[8]={0};
-        if(sscanf(l,"%lx-%lx %4s",&lo,&hi,pm)<3) continue;
-        if(pm[0]!='r'||hi-lo<4096) continue;
-        if(strchr(l+50,'/')) continue;
-        if(strstr(l,"[vdso]")||strstr(l,"[stack]")) continue;
-        o[n].s=lo; o[n].e=hi; n++;
-    }
-    fclose(f); return n;
-}
-
 static bool in_mp(uint64_t a, reg_t *mp, int nmp) {
     for(int i=0;i<nmp;i++) if(a>=mp[i].s&&a<mp[i].e) return true;
     return false;
-}
-
-/* scan buffer for float position triples */
-static int scan_floats(uint64_t base, const uint8_t *buf, int len,
-                       FILE *out, const char *lbl, bool verbose) {
-    int found=0;
-    for(int off=0;off+12<=len;off+=4){
-        float fx,fy,fz;
-        memcpy(&fx,buf+off,4); memcpy(&fy,buf+off+4,4); memcpy(&fz,buf+off+8,4);
-        if(!isfinite(fx)||!isfinite(fy)||!isfinite(fz)) continue;
-        float m=sqrtf(fx*fx+fy*fy+fz*fz);
-        int nz=(fabsf(fx)>10)+(fabsf(fy)>10)+(fabsf(fz)>10);
-        if(m>1000&&m<5e5&&nz>=2){
-            if(verbose||found<8)
-                fprintf(out,"  %s+0x%x flt(%.1f,%.1f,%.1f) m=%.0f\n",
-                        lbl,off,fx,fy,fz,m);
-            found++;
-        }
-    }
-    return found;
-}
-
-/* scan buffer for double position triples */
-static int scan_doubles(uint64_t base, const uint8_t *buf, int len,
-                        FILE *out, const char *lbl, bool verbose) {
-    int found=0;
-    for(int off=0;off+24<=len;off+=8){
-        double dx,dy,dz;
-        memcpy(&dx,buf+off,8); memcpy(&dy,buf+off+8,8); memcpy(&dz,buf+off+16,8);
-        if(!isfinite(dx)||!isfinite(dy)||!isfinite(dz)) continue;
-        double m=sqrt(dx*dx+dy*dy+dz*dz);
-        int nz=(fabs(dx)>10)+(fabs(dy)>10)+(fabs(dz)>10);
-        if(m>1000&&m<5e6&&nz>=2){
-            if(verbose||found<8)
-                fprintf(out,"  %s+0x%x dbl(%.1f,%.1f,%.1f) m=%.0f\n",
-                        lbl,off,dx,dy,dz,m);
-            found++;
-        }
-    }
-    return found;
 }
 
 static void hexdump_f(uint64_t a, int rows) {
@@ -150,11 +95,52 @@ static void hexdump_f(uint64_t a, int rows) {
     }
 }
 
+static void msleep(int ms) {
+    struct timespec ts={ms/1000,(ms%1000)*1000000L};
+    nanosleep(&ts,NULL);
+}
+
+/* scan buffer for float/double position triples, report all to file */
+static int scan_positions(const uint8_t *buf, int len, FILE *out,
+                          const char *lbl, bool do_flt, bool do_dbl) {
+    int found=0;
+    if(do_flt){
+        for(int off=0;off+12<=len;off+=4){
+            float fx,fy,fz;
+            memcpy(&fx,buf+off,4); memcpy(&fy,buf+off+4,4); memcpy(&fz,buf+off+8,4);
+            if(!isfinite(fx)||!isfinite(fy)||!isfinite(fz)) continue;
+            float m=sqrtf(fx*fx+fy*fy+fz*fz);
+            int nz=(fabsf(fx)>10)+(fabsf(fy)>10)+(fabsf(fz)>10);
+            if(m>1000&&m<5e5&&nz>=2){
+                fprintf(out,"  %s+0x%x flt(%.1f,%.1f,%.1f) m=%.0f\n",
+                        lbl,off,fx,fy,fz,m);
+                found++;
+            }
+        }
+    }
+    if(do_dbl){
+        for(int off=0;off+24<=len;off+=8){
+            double dx,dy,dz;
+            memcpy(&dx,buf+off,8); memcpy(&dy,buf+off+8,8); memcpy(&dz,buf+off+16,8);
+            if(!isfinite(dx)||!isfinite(dy)||!isfinite(dz)) continue;
+            double m=sqrt(dx*dx+dy*dy+dz*dz);
+            int nz=(fabs(dx)>10)+(fabs(dy)>10)+(fabs(dz)>10);
+            if(m>1000&&m<5e6&&nz>=2){
+                fprintf(out,"  %s+0x%x dbl(%.1f,%.1f,%.1f) m=%.0f\n",
+                        lbl,off,dx,dy,dz,m);
+                found++;
+            }
+        }
+    }
+    return found;
+}
+
 /* ========== main ========== */
 int main(void)
 {
-    fprintf(stderr,"=== ojbs heap scanner v4 — float probe ===\n\n");
-    fprintf(stderr,"Apri Fortnite, entra in partita e MUOVITI!\n");
+    fprintf(stderr,"=== ojbs heap scanner v5 — tight monitor ===\n\n");
+    fprintf(stderr,"Apri Fortnite, entra in partita e MUOVITI TANTO!\n");
+    fprintf(stderr,"Corri, salta, non stare fermo!\n");
     fprintf(stderr,"Lo scanner parte tra %d secondi...\n\n",DELAY_SEC);
     for(int s=DELAY_SEC;s>0;s--){fprintf(stderr,"\r  %d...  ",s);fflush(stderr);sleep(1);}
     fprintf(stderr,"\r  VIA!    \n\n");
@@ -165,20 +151,17 @@ int main(void)
 
     uint64_t mb=0,ms=0;
     if(!find_module(MODULE_NAME,&mb,&ms)){fprintf(stderr,"[!] modulo non trovato\n");return 1;}
-    fprintf(stderr,"Module: 0x%llx +0x%llx\n",(unsigned long long)mb,(unsigned long long)ms);
 
     reg_t *mpage=calloc(MAX_MOD_PAGES,sizeof(reg_t));
     int nmp=collect_mod_pages(MODULE_NAME,mpage,MAX_MOD_PAGES);
 
     g_det=fopen(DETAIL_PATH,"w");
     if(!g_det){fprintf(stderr,"[!] no file\n");return 1;}
-    fprintf(g_det,"=== heapscan v4 float probe ===\nPID:%d mod:0x%llx pages:%d\n\n",
-            g_pid,(unsigned long long)mb,nmp);
+    fprintf(g_det,"=== heapscan v5 tight monitor ===\nPID:%d\n\n",g_pid);
 
     /* ---- CHAIN WALK ---- */
-    fprintf(stderr,"\n--- Chain ---\n");
     uint64_t world=0; rp(mb+GWORLD_RVA,&world);
-    if(!world){fprintf(stderr,"[!] GWorld NULL — sei in partita?\n");fclose(g_det);return 1;}
+    if(!world){fprintf(stderr,"[!] GWorld NULL\n");fclose(g_det);return 1;}
     uint64_t gi=0; rp(world+0x170,&gi);
     uint64_t lpd=0; rp(gi+0x168,&lpd);
     uint64_t lp0=0; rp(lpd,&lp0);
@@ -193,317 +176,243 @@ int main(void)
             if(f>30&&f<150){pc=c;pcm=t;break;}
         }
     }
-    uint64_t gs=0; rp(world+0x270,&gs);
-    uint64_t pl=0;
-    for(uint32_t po=0x28;po<=0x40;po+=8){rp(world+po,&pl);if(pp(pl))break;pl=0;}
 
-    fprintf(stderr,"PC=0x%llx PCM=0x%llx GS=0x%llx PL=0x%llx\n",
-            (unsigned long long)pc,(unsigned long long)pcm,
-            (unsigned long long)gs,(unsigned long long)pl);
-    fprintf(g_det,"PC=0x%llx PCM=0x%llx GS=0x%llx PL=0x%llx\n\n",
-            (unsigned long long)pc,(unsigned long long)pcm,
-            (unsigned long long)gs,(unsigned long long)pl);
+    fprintf(stderr,"PC=0x%llx PCM=0x%llx\n",(unsigned long long)pc,(unsigned long long)pcm);
+    fprintf(g_det,"PC=0x%llx PCM=0x%llx\n\n",(unsigned long long)pc,(unsigned long long)pcm);
 
-    /* ---- PHASE 2: PC EXHAUSTIVE FIELD SCAN ---- */
-    fprintf(stderr,"\n--- PC field scan (float+double) ---\n");
-    fprintf(g_det,"--- PC FIELD SCAN ---\n");
+    /* ---- RESOLVE TARGETS ---- */
+    fprintf(stderr,"\n--- Resolving targets ---\n");
 
-    uint8_t pcbuf[0xC00];
-    if(!mr(pc,pcbuf,0xC00)){fprintf(stderr,"[!] can't read PC\n");}
+    #define MAX_TGT 8
+    typedef struct {
+        const char *name;
+        uint64_t addr;
+        uint32_t roff;  /* read offset */
+        uint32_t rlen;  /* read length */
+        bool ok;
+    } tgt_t;
 
-    typedef struct { uint64_t addr; uint32_t pc_off; int fhits; int dhits; } pc_target_t;
-    pc_target_t pc_tgts[384];
-    int n_pc_tgts=0;
+    tgt_t tgts[MAX_TGT];
+    int ntgt=0;
 
-    int total_fhits=0, total_dhits=0;
-    for(uint32_t off=0;off+8<=0xC00;off+=8){
-        uint64_t v;
-        memcpy(&v,pcbuf+off,8);
+    /* T0: PC+0x88 -> float positions near +0x188 */
+    { uint64_t v=0; rp(pc+0x88,&v);
+      if(pp(v)&&!in_mp(v,mpage,nmp)){
+        tgts[ntgt]=(tgt_t){"PC+0x88",v,0x0,0x600,true}; ntgt++;
+        fprintf(stderr,"  T0: PC+0x88 -> 0x%llx\n",(unsigned long long)v);
+      } else fprintf(stderr,"  T0: PC+0x88 unreadable\n");
+    }
+
+    /* T1: PC+0x488 -> double positions near +0x250 */
+    { uint64_t v=0; rp(pc+0x488,&v);
+      if(pp(v)&&!in_mp(v,mpage,nmp)){
+        tgts[ntgt]=(tgt_t){"PC+0x488",v,0x0,0x800,true}; ntgt++;
+        fprintf(stderr,"  T1: PC+0x488 -> 0x%llx\n",(unsigned long long)v);
+      } else fprintf(stderr,"  T1: PC+0x488 unreadable\n");
+    }
+
+    /* T2: PC+0x8d0 -> sub+0x80 -> float near +0x134 */
+    { uint64_t v=0,s=0; rp(pc+0x8d0,&v);
+      if(pp(v)&&!in_mp(v,mpage,nmp)){ rp(v+0x80,&s);
+        if(pp(s)&&!in_mp(s,mpage,nmp)){
+          tgts[ntgt]=(tgt_t){"PC+0x8d0->+0x80",s,0x0,0x400,true}; ntgt++;
+          fprintf(stderr,"  T2: PC+0x8d0->+0x80 -> 0x%llx\n",(unsigned long long)s);
+        } else fprintf(stderr,"  T2: sub unreadable\n");
+      } else fprintf(stderr,"  T2: PC+0x8d0 unreadable\n");
+    }
+
+    /* T3: PC+0x8e0 -> float near +0xa4 */
+    { uint64_t v=0; rp(pc+0x8e0,&v);
+      if(pp(v)&&!in_mp(v,mpage,nmp)){
+        tgts[ntgt]=(tgt_t){"PC+0x8e0",v,0x0,0x600,true}; ntgt++;
+        fprintf(stderr,"  T3: PC+0x8e0 -> 0x%llx\n",(unsigned long long)v);
+      } else fprintf(stderr,"  T3: PC+0x8e0 unreadable\n");
+    }
+
+    /* T4: PCM full scan for camera position */
+    if(pcm){
+        tgts[ntgt]=(tgt_t){"PCM",pcm,0x0,0x800,true}; ntgt++;
+        fprintf(stderr,"  T4: PCM 0x%llx\n",(unsigned long long)pcm);
+    }
+
+    /* T5-T7: extra PC offsets that might be the real pawn */
+    static const uint32_t extra_pco[]={0x340,0x350,0x360,0x370,0x380,0x390,0x3a0,0x3b0,
+                                        0x3c0,0x3d8,0x3e0,0x3e8,0x3f0,0x448,0x450,0x460,
+                                        0x468,0x470,0x478,0x490,0x498,0x4a0,0x500,0x508,
+                                        0x800,0x808,0x810,0x818,0x820,0x828,0x830,0x838,
+                                        0x840,0x848,0x850,0x858,0x860,0x868,0x870,0x878,
+                                        0x880,0x888,0x890,0x898,0x8a0,0x8a8,0x8b0,0x8b8,
+                                        0x8c0,0x8c8,0x8d8,0x8e8,0x8f0,0x8f8};
+    for(int ei=0;ei<(int)(sizeof(extra_pco)/sizeof(extra_pco[0]))&&ntgt<MAX_TGT;ei++){
+        uint64_t v=0; rp(pc+extra_pco[ei],&v);
         if(!pp(v)||in_mp(v,mpage,nmp)) continue;
-
-        uint8_t tbuf[0x600];
-        if(!mr(v,tbuf,0x600)) continue;
-
-        char lbl[32]; snprintf(lbl,sizeof(lbl),"PC+0x%x->",off);
-        int fh=scan_floats(v,tbuf,0x600,g_det,lbl,false);
-        int dh=scan_doubles(v,tbuf,0x600,g_det,lbl,false);
-
-        if(fh||dh){
-            fprintf(stderr,"  PC+0x%03x -> 0x%llx flt=%d dbl=%d\n",
-                    off,(unsigned long long)v,fh,dh);
-            total_fhits+=fh; total_dhits+=dh;
-        }
-
-        if(n_pc_tgts<384){
-            pc_tgts[n_pc_tgts].addr=v;
-            pc_tgts[n_pc_tgts].pc_off=off;
-            pc_tgts[n_pc_tgts].fhits=fh;
-            pc_tgts[n_pc_tgts].dhits=dh;
-            n_pc_tgts++;
-        }
-
-        /* also probe the target's pointer fields as RC candidates */
-        for(uint32_t ro=0x80;ro+8<=0x200;ro+=8){
-            uint64_t rc;
-            memcpy(&rc,tbuf+ro,8);
-            if(!pp(rc)||in_mp(rc,mpage,nmp)) continue;
-            uint8_t rcbuf[0x400];
-            if(!mr(rc,rcbuf,0x400)) continue;
-            char rl[48]; snprintf(rl,sizeof(rl),"PC+0x%x->+0x%x->",off,ro);
-            int rfh=scan_floats(rc,rcbuf,0x400,g_det,rl,false);
-            int rdh=scan_doubles(rc,rcbuf,0x400,g_det,rl,false);
-            if(rfh||rdh){
-                fprintf(stderr,"    ->+0x%x -> 0x%llx flt=%d dbl=%d\n",
-                        ro,(unsigned long long)rc,rfh,rdh);
-                total_fhits+=rfh; total_dhits+=rdh;
-            }
-        }
-    }
-    fprintf(stderr,"PC targets: %d, positions: flt=%d dbl=%d\n",
-            n_pc_tgts,total_fhits,total_dhits);
-
-    /* ---- PHASE 3: MANAGER 0xE0 ELEMENTS ---- */
-    fprintf(stderr,"\n--- Manager search ---\n");
-
-    uint8_t needle[8]; memcpy(needle,&pc,8);
-    reg_t *heap=calloc(MAX_REGIONS,sizeof(reg_t));
-    int nheap=collect_heap(heap,MAX_REGIONS);
-    uint8_t *sbuf=malloc(SCAN_BUF);
-    uint64_t mgr=0;
-    for(int ri=0;ri<nheap&&!mgr;ri++){
-        uint64_t rs=heap[ri].s, rz=heap[ri].e-rs;
-        for(uint64_t off=0;off<rz&&!mgr;){
-            uint64_t ch=rz-off; if(ch>SCAN_BUF)ch=SCAN_BUF;
-            if(!mr(rs+off,sbuf,ch)){off+=ch;continue;}
-            for(uint64_t i=0;i+8<=ch;i+=8){
-                if(memcmp(sbuf+i,needle,8)!=0) continue;
-                uint64_t base=rs+off+i-8;
-                uint64_t vt=0; rp(base,&vt);
-                if(!in_mp(vt,mpage,nmp)) continue;
-                uint64_t v150=0; rp(base+0x150,&v150);
-                if(v150==pl||(pp(v150)&&v150!=pc)){
-                    mgr=base;break;
-                }
-            }
-            off+=ch;
-        }
-    }
-    fprintf(stderr,"Manager: %s\n",mgr?"TROVATO":"non trovato");
-    fprintf(g_det,"\n--- MANAGER ---\nmgr=0x%llx\n",(unsigned long long)mgr);
-
-    /* read the 0xE0-stride array from manager */
-    uint64_t e0_elems[64]; int n_e0=0;
-    int e0_fhits=0;
-    if(mgr){
-        for(uint32_t mo=0x228;mo+8<=0x378;mo+=8){
-            uint64_t v=0; rp(mgr+mo,&v);
-            if(pp(v)&&n_e0<64) e0_elems[n_e0++]=v;
-        }
-        fprintf(stderr,"0xE0-stride elements: %d\n",n_e0);
-        fprintf(g_det,"0xE0 elements: %d\n",n_e0);
-
-        /* hex dump first 3 */
-        for(int i=0;i<3&&i<n_e0;i++){
-            fprintf(g_det,"\nE0 elem #%d: 0x%llx\n",i,(unsigned long long)e0_elems[i]);
-            hexdump_f(e0_elems[i],7);
-        }
-
-        /* float + double scan on each */
-        for(int i=0;i<n_e0;i++){
-            uint8_t eb[0xE0];
-            if(!mr(e0_elems[i],eb,0xE0)) continue;
-            char lbl[32]; snprintf(lbl,sizeof(lbl),"E0[%d]",i);
-            int fh=scan_floats(e0_elems[i],eb,0xE0,g_det,lbl,true);
-            int dh=scan_doubles(e0_elems[i],eb,0xE0,g_det,lbl,true);
-            if(fh||dh){
-                fprintf(stderr,"  E0[%d] 0x%llx flt=%d dbl=%d\n",
-                        i,(unsigned long long)e0_elems[i],fh,dh);
-                e0_fhits+=fh;
-            }
-        }
-        fprintf(stderr,"E0 float hits: %d\n",e0_fhits);
-    }
-
-    /* ---- PHASE 4: PLAYERSTATE FLOAT SCAN ---- */
-    fprintf(stderr,"\n--- PlayerState scan ---\n");
-    fprintf(g_det,"\n--- PLAYERSTATE SCAN ---\n");
-
-    uint64_t pa_data=0,pa_cnt=0;
-    rp(gs+0x138,&pa_data); r32(gs+0x140,(uint32_t*)&pa_cnt);
-    if(pa_cnt>200) pa_cnt=200;
-    fprintf(stderr,"PA: %llu entries\n",(unsigned long long)pa_cnt);
-
-    uint64_t ps_addrs[200]; int n_ps=0;
-    int ps_fhits=0, ps_dhits=0;
-    for(uint64_t i=0;i<pa_cnt&&n_ps<200;i++){
-        uint64_t ps=0; rp(pa_data+i*8,&ps);
-        if(!pp(ps)) continue;
-        ps_addrs[n_ps]=ps;
-
-        uint8_t psbuf[0x600];
-        if(!mr(ps,psbuf,0x600)){n_ps++;continue;}
-
-        char lbl[32]; snprintf(lbl,sizeof(lbl),"PS[%d]",n_ps);
-        int fh=scan_floats(ps,psbuf,0x600,g_det,lbl,n_ps<5);
-        int dh=scan_doubles(ps,psbuf,0x600,g_det,lbl,n_ps<5);
-
-        if(fh||dh){
-            if(n_ps<20)
-                fprintf(stderr,"  PS[%d] 0x%llx flt=%d dbl=%d\n",
-                        n_ps,(unsigned long long)ps,fh,dh);
-            ps_fhits+=fh; ps_dhits+=dh;
-        }
-
-        /* hex dump first 2 PS to file */
-        if(n_ps<2){
-            fprintf(g_det,"\nPS[%d] hex 0x%llx:\n",n_ps,(unsigned long long)ps);
-            hexdump_f(ps,12);
-        }
-        n_ps++;
-    }
-    fprintf(stderr,"PS: %d read, flt=%d dbl=%d\n",n_ps,ps_fhits,ps_dhits);
-
-    /* also probe PS sub-objects (first 10 PS, follow pointers) */
-    fprintf(g_det,"\n--- PS sub-object probe ---\n");
-    int sub_fhits=0;
-    for(int pi=0;pi<10&&pi<n_ps;pi++){
-        uint8_t psbuf[0x600];
-        if(!mr(ps_addrs[pi],psbuf,0x600)) continue;
-        for(uint32_t fo=0x80;fo+8<=0x400;fo+=8){
-            uint64_t sv;
-            memcpy(&sv,psbuf+fo,8);
-            if(!pp(sv)||in_mp(sv,mpage,nmp)) continue;
-            uint8_t sub[0x400];
-            if(!mr(sv,sub,0x400)) continue;
-            char lbl[48]; snprintf(lbl,sizeof(lbl),"PS[%d]+0x%x->",pi,fo);
-            int sfh=scan_floats(sv,sub,0x400,g_det,lbl,false);
-            int sdh=scan_doubles(sv,sub,0x400,g_det,lbl,false);
-            if(sfh||sdh){
-                sub_fhits+=sfh;
-                if(sub_fhits<=5)
-                    fprintf(stderr,"  PS[%d]+0x%x -> 0x%llx flt=%d dbl=%d\n",
-                            pi,fo,(unsigned long long)sv,sfh,sdh);
-            }
-        }
-    }
-    fprintf(stderr,"PS sub-object float hits: %d\n",sub_fhits);
-
-    /* ---- PHASE 5: DIFF (2 seconds) ---- */
-    fprintf(stderr,"\n--- Diff (2 sec — MUOVITI!) ---\n");
-    fprintf(g_det,"\n--- DIFF ---\n");
-
-    typedef struct { uint64_t addr; uint8_t d[0x200]; } snap_t;
-    snap_t *snaps=calloc(MAX_SNAP,sizeof(snap_t));
-    int ns=0;
-
-    /* snapshot PC targets that had position hits first */
-    for(int i=0;i<n_pc_tgts&&ns<MAX_SNAP;i++){
-        if(pc_tgts[i].fhits||pc_tgts[i].dhits){
-            snaps[ns].addr=pc_tgts[i].addr;
-            mr(pc_tgts[i].addr,snaps[ns].d,0x200);
-            ns++;
-        }
-    }
-    /* then some without hits for discovery */
-    for(int i=0;i<n_pc_tgts&&ns<(MAX_SNAP/3);i++){
-        if(!pc_tgts[i].fhits&&!pc_tgts[i].dhits){
-            bool dup=false;
-            for(int j=0;j<ns;j++) if(snaps[j].addr==pc_tgts[i].addr){dup=true;break;}
-            if(!dup){
-                snaps[ns].addr=pc_tgts[i].addr;
-                mr(pc_tgts[i].addr,snaps[ns].d,0x200);
-                ns++;
-            }
-        }
-    }
-
-    /* snapshot 0xE0 elements */
-    for(int i=0;i<n_e0&&ns<MAX_SNAP;i++){
-        snaps[ns].addr=e0_elems[i];
-        mr(e0_elems[i],snaps[ns].d,0xE0);
-        ns++;
-    }
-
-    /* snapshot first 80 PlayerStates */
-    for(int i=0;i<80&&i<n_ps&&ns<MAX_SNAP;i++){
-        snaps[ns].addr=ps_addrs[i];
-        mr(ps_addrs[i],snaps[ns].d,0x200);
-        ns++;
-    }
-
-    fprintf(stderr,"Snap: %d oggetti, aspetto 2 sec...\n",ns);
-    sleep(2);
-
-    int movers=0;
-    for(int si=0;si<ns;si++){
-        uint8_t d2[0x200];
-        int rsz=0x200;
-        /* E0 elements are only 0xE0 bytes */
-        bool is_e0=false;
-        for(int i=0;i<n_e0;i++) if(snaps[si].addr==e0_elems[i]){is_e0=true;break;}
-        if(is_e0) rsz=0xE0;
-
-        if(!mr(snaps[si].addr,d2,rsz)) continue;
-        int ch=0, first=-1;
-        for(int b=0;b<rsz;b++){
-            if(snaps[si].d[b]!=d2[b]){ch++;if(first<0)first=b;}
-        }
-        if(ch==0) continue;
-        movers++;
-        fprintf(stderr,"  MOVED: 0x%llx ch=%d first=+0x%x\n",
-                (unsigned long long)snaps[si].addr,ch,first);
-        fprintf(g_det,"MOVED: 0x%llx ch=%d first=+0x%x\n",
-                (unsigned long long)snaps[si].addr,ch,first);
-
-        /* float + double position scan on changed region */
-        int ds=(first>12?first-12:0)&~3;
-        for(uint32_t off=ds;off+12<=(uint32_t)rsz;off+=4){
+        bool dup=false;
+        for(int j=0;j<ntgt;j++) if(tgts[j].addr==v){dup=true;break;}
+        if(dup) continue;
+        /* quick check: does this target have float positions? */
+        uint8_t tb[0x400];
+        if(!mr(v,tb,0x400)) continue;
+        int hits=0;
+        for(int off=0;off+12<=0x400;off+=4){
             float fx,fy,fz;
-            memcpy(&fx,d2+off,4); memcpy(&fy,d2+off+4,4); memcpy(&fz,d2+off+8,4);
+            memcpy(&fx,tb+off,4); memcpy(&fy,tb+off+4,4); memcpy(&fz,tb+off+8,4);
             if(!isfinite(fx)||!isfinite(fy)||!isfinite(fz)) continue;
             float m=sqrtf(fx*fx+fy*fy+fz*fz);
-            int nz=(fabsf(fx)>10)+(fabsf(fy)>10)+(fabsf(fz)>10);
-            if(m>1000&&m<5e5&&nz>=2){
-                fprintf(stderr,"    +0x%x flt(%.1f,%.1f,%.1f)\n",off,fx,fy,fz);
-                fprintf(g_det,"  +0x%x flt(%.1f,%.1f,%.1f) m=%.0f\n",off,fx,fy,fz,m);
-            }
+            if(m>5000&&m<5e5&&(fabsf(fx)>100||fabsf(fy)>100||fabsf(fz)>100)) hits++;
         }
-        for(uint32_t off=ds&~7;off+24<=(uint32_t)rsz;off+=8){
-            double dx,dy,dz;
-            memcpy(&dx,d2+off,8); memcpy(&dy,d2+off+8,8); memcpy(&dz,d2+off+16,8);
-            if(!isfinite(dx)||!isfinite(dy)||!isfinite(dz)) continue;
-            double m=sqrt(dx*dx+dy*dy+dz*dz);
-            int nz=(fabs(dx)>10)+(fabs(dy)>10)+(fabs(dz)>10);
-            if(m>1000&&m<5e6&&nz>=2){
-                fprintf(stderr,"    +0x%x dbl(%.1f,%.1f,%.1f)\n",off,dx,dy,dz);
-                fprintf(g_det,"  +0x%x dbl(%.1f,%.1f,%.1f) m=%.0f\n",off,dx,dy,dz,m);
-            }
+        if(hits>=2){
+            char *nm=malloc(32); snprintf(nm,32,"PC+0x%x",extra_pco[ei]);
+            tgts[ntgt]=(tgt_t){nm,v,0x0,0x400,true}; ntgt++;
+            fprintf(stderr,"  T%d: %s -> 0x%llx (flt=%d)\n",ntgt-1,nm,(unsigned long long)v,hits);
         }
     }
-    fprintf(stderr,"\nDiff: %d/%d mossi\n",movers,ns);
 
-    /* ---- SUMMARY ---- */
+    fprintf(stderr,"Targets resolved: %d\n\n",ntgt);
+
+    /* ---- PHASE 2: ONE-TIME FULL SCAN ---- */
+    fprintf(stderr,"--- Full position scan ---\n");
+    for(int i=0;i<ntgt;i++){
+        if(!tgts[i].ok) continue;
+        uint8_t *buf=calloc(1,tgts[i].rlen);
+        if(!mr(tgts[i].addr+tgts[i].roff,buf,tgts[i].rlen)){
+            fprintf(stderr,"  %s: read failed\n",tgts[i].name);
+            tgts[i].ok=false; free(buf); continue;
+        }
+        fprintf(g_det,"--- %s @ 0x%llx ---\n",tgts[i].name,(unsigned long long)tgts[i].addr);
+        hexdump_f(tgts[i].addr+tgts[i].roff, tgts[i].rlen>512?16:(int)(tgts[i].rlen/32));
+
+        int hits=scan_positions(buf,tgts[i].rlen,g_det,tgts[i].name,true,true);
+        fprintf(stderr,"  %s: %d position hits\n",tgts[i].name,hits);
+        free(buf);
+    }
+
+    /* ---- PHASE 3: TIGHT LOOP ---- */
+    fprintf(stderr,"\n--- Tight monitor (%d samples x %dms) — MUOVITI! ---\n",
+            N_SAMPLES,SAMPLE_MS);
+    fprintf(g_det,"\n--- TIGHT MONITOR ---\n");
+
+    /* initial snapshot */
+    uint8_t **snap0=calloc(ntgt,sizeof(uint8_t*));
+    for(int i=0;i<ntgt;i++){
+        if(!tgts[i].ok) continue;
+        snap0[i]=calloc(1,tgts[i].rlen);
+        mr(tgts[i].addr+tgts[i].roff,snap0[i],tgts[i].rlen);
+    }
+
+    /* also read yaw for movement confirmation */
+    float yaw0=0; rf(pc+0x320,&yaw0);
+
+    /* sample loop */
+    typedef struct { int tgt_idx; int sample; uint32_t first_ch; int n_ch; } move_t;
+    move_t moves[N_SAMPLES*MAX_TGT];
+    int nmoves=0;
+
+    for(int s=0;s<N_SAMPLES;s++){
+        msleep(SAMPLE_MS);
+        for(int i=0;i<ntgt;i++){
+            if(!tgts[i].ok||!snap0[i]) continue;
+            uint8_t *cur=calloc(1,tgts[i].rlen);
+            if(!mr(tgts[i].addr+tgts[i].roff,cur,tgts[i].rlen)){free(cur);continue;}
+            int ch=0; uint32_t first=0xFFFF;
+            for(uint32_t b=0;b<tgts[i].rlen;b++){
+                if(snap0[i][b]!=cur[b]){ch++;if(b<first)first=b;}
+            }
+            if(ch>0 && nmoves<N_SAMPLES*MAX_TGT){
+                moves[nmoves].tgt_idx=i;
+                moves[nmoves].sample=s;
+                moves[nmoves].first_ch=first;
+                moves[nmoves].n_ch=ch;
+                nmoves++;
+
+                /* on first detection, log positions at changed region */
+                bool first_time=true;
+                for(int m=0;m<nmoves-1;m++)
+                    if(moves[m].tgt_idx==i){first_time=false;break;}
+                if(first_time){
+                    fprintf(stderr,"  [s%d] %s MOVED ch=%d first=+0x%x\n",
+                            s,tgts[i].name,ch,first);
+                    fprintf(g_det,"\nFIRST MOVE: %s sample=%d ch=%d first=+0x%x\n",
+                            tgts[i].name,s,ch,first);
+
+                    /* scan changed region for positions */
+                    int ds=(first>16?first-16:0)&~3;
+                    int de=first+ch+32;
+                    if(de>(int)tgts[i].rlen) de=tgts[i].rlen;
+                    for(int off=ds;off+12<=de;off+=4){
+                        float fx,fy,fz;
+                        memcpy(&fx,cur+off,4); memcpy(&fy,cur+off+4,4); memcpy(&fz,cur+off+8,4);
+                        if(!isfinite(fx)||!isfinite(fy)||!isfinite(fz)) continue;
+                        float m=sqrtf(fx*fx+fy*fy+fz*fz);
+                        int nz=(fabsf(fx)>10)+(fabsf(fy)>10)+(fabsf(fz)>10);
+                        if(m>500&&m<5e5&&nz>=2)
+                            fprintf(g_det,"  +0x%x flt(%.1f,%.1f,%.1f) m=%.0f\n",
+                                    off,fx,fy,fz,m);
+                    }
+                    for(int off=ds&~7;off+24<=de;off+=8){
+                        double dx,dy,dz;
+                        memcpy(&dx,cur+off,8); memcpy(&dy,cur+off+8,8); memcpy(&dz,cur+off+16,8);
+                        if(!isfinite(dx)||!isfinite(dy)||!isfinite(dz)) continue;
+                        double m=sqrt(dx*dx+dy*dy+dz*dz);
+                        int nz=(fabs(dx)>10)+(fabs(dy)>10)+(fabs(dz)>10);
+                        if(m>500&&m<5e6&&nz>=2)
+                            fprintf(g_det,"  +0x%x dbl(%.1f,%.1f,%.1f) m=%.0f\n",
+                                    off,dx,dy,dz,m);
+                    }
+
+                    /* hex dump the changed region */
+                    fprintf(g_det,"  hex at change:\n");
+                    int hstart=(first/32)*32;
+                    for(int r=0;r<4;r++){
+                        int o=hstart+r*32;
+                        if(o+32>(int)tgts[i].rlen) break;
+                        fprintf(g_det,"    +%03x: ",o);
+                        for(int j=0;j<32;j++){
+                            fprintf(g_det,"%02x",cur[o+j]);
+                            if(j%8==7) fprintf(g_det," ");
+                        }
+                        fprintf(g_det,"\n");
+                    }
+                }
+            }
+            /* update snapshot for next comparison */
+            memcpy(snap0[i],cur,tgts[i].rlen);
+            free(cur);
+        }
+    }
+
+    float yaw1=0; rf(pc+0x320,&yaw1);
+    fprintf(stderr,"\nYaw: %.1f -> %.1f (delta=%.1f)\n",yaw0,yaw1,yaw1-yaw0);
+
+    /* ---- PHASE 4: SUMMARY ---- */
     fprintf(stderr,"\n=============================\n");
     fprintf(stderr,"=== RISULTATO ===\n");
-    fprintf(stderr,"PC targets:       %d (flt=%d dbl=%d)\n",n_pc_tgts,total_fhits,total_dhits);
-    fprintf(stderr,"Manager:          %s\n",mgr?"TROVATO":"non trovato");
-    fprintf(stderr,"E0 elements:      %d (flt=%d)\n",n_e0,e0_fhits);
-    fprintf(stderr,"PlayerStates:     %d (flt=%d dbl=%d sub=%d)\n",
-            n_ps,ps_fhits,ps_dhits,sub_fhits);
-    fprintf(stderr,"Movers (2s):      %d/%d\n",movers,ns);
+
+    /* per-target movement summary */
+    for(int i=0;i<ntgt;i++){
+        if(!tgts[i].ok) continue;
+        int move_count=0, total_ch=0;
+        for(int m=0;m<nmoves;m++){
+            if(moves[m].tgt_idx==i){move_count++;total_ch+=moves[m].n_ch;}
+        }
+        const char *status=move_count>0?"*** MUOVE ***":"fermo";
+        fprintf(stderr,"  %s: %s (%d/%d samples, avg %d byte)\n",
+                tgts[i].name,status,move_count,N_SAMPLES,
+                move_count?total_ch/move_count:0);
+        fprintf(g_det,"\n%s: moves=%d/%d avg_ch=%d\n",
+                tgts[i].name,move_count,N_SAMPLES,
+                move_count?total_ch/move_count:0);
+    }
+
+    fprintf(stderr,"\nYaw delta: %.1f (>0 = ti stai muovendo)\n",fabsf(yaw1-yaw0));
     fprintf(stderr,"=============================\n");
     fprintf(stderr,"Dettagli: %s\n",DETAIL_PATH);
     fprintf(stderr,"Per mandare:\n");
     fprintf(stderr,"  cat %s\n",DETAIL_PATH);
     fprintf(stderr,"=============================\n");
 
-    fprintf(g_det,"\n=== SUMMARY ===\n");
-    fprintf(g_det,"pc_tgts=%d flt=%d dbl=%d\n",n_pc_tgts,total_fhits,total_dhits);
-    fprintf(g_det,"mgr=%s e0=%d e0_flt=%d\n",mgr?"yes":"no",n_e0,e0_fhits);
-    fprintf(g_det,"ps=%d ps_flt=%d ps_dbl=%d sub_flt=%d\n",n_ps,ps_fhits,ps_dhits,sub_fhits);
-    fprintf(g_det,"movers=%d/%d\n",movers,ns);
+    fprintf(g_det,"\nyaw: %.1f -> %.1f delta=%.1f\n",yaw0,yaw1,yaw1-yaw0);
 
-    fclose(g_det);
-    free(sbuf); free(heap); free(mpage); free(snaps);
+    for(int i=0;i<ntgt;i++) free(snap0[i]);
+    free(snap0); free(mpage);
     return 0;
 }
