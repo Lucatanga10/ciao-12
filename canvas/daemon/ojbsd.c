@@ -324,7 +324,7 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
              subs_hit < MAX_SUBS_PER_ACTOR && g_nents < MAX_ENTS; soff += 8) {
             uint64_t sub;
             memcpy(&sub, abuf + soff, 8);
-            if (!ptr_ok(sub) || mem_in_module(&g_tgt, sub) || sub == actors[i])
+            if (!ptr_ok(sub) || sub == actors[i])
                 continue;
 
             bool dup = false;
@@ -335,6 +335,10 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
 
             uint8_t sbuf[SBUF_SZ];
             if (!mem_read(&g_tgt, sub, sbuf, SBUF_SZ)) continue;
+
+            uint64_t sub_vt;
+            memcpy(&sub_vt, sbuf, 8);
+            if (!ptr_ok(sub_vt) || !mem_in_module(&g_tgt, sub_vt)) continue;
 
             for (int poff = 0; poff + 24 <= SBUF_SZ; poff += 8) {
                 if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
@@ -428,7 +432,7 @@ static int follow_cells(tarr_t *pl_arr, uint64_t dom_vt)
         for (int off = 0x20; off + 8 <= 0x600; off += 8) {
             uint64_t ptr;
             memcpy(&ptr, abuf + off, 8);
-            if (!ptr_ok(ptr) || ptr == g0[gi] || mem_in_module(&g_tgt, ptr))
+            if (!ptr_ok(ptr) || ptr == g0[gi])
                 continue;
 
             uint8_t tbuf[0x600];
@@ -590,11 +594,11 @@ static void find_camera(void)
         }
     }
 
-    /* strategy 3: rotation in PC (extended: 0x100..0x600), position from entities */
+    /* strategy 3: rotation in PC (0x200..0x600), position from entities */
     if (g_pc) {
         uint8_t pcbuf[0x600];
         if (mem_read(&g_tgt, g_pc, pcbuf, sizeof(pcbuf))) {
-            for (int off = 0x100; off + 24 <= 0x600; off += 8) {
+            for (int off = 0x200; off + 24 <= 0x600; off += 8) {
                 double rot[3];
                 memcpy(rot, pcbuf + off, 24);
                 if (is_rot_d(rot)) {
@@ -607,7 +611,7 @@ static void find_camera(void)
                     return;
                 }
             }
-            for (int off = 0x100; off + 12 <= 0x600; off += 4) {
+            for (int off = 0x200; off + 12 <= 0x600; off += 4) {
                 float rotf[3];
                 memcpy(rotf, pcbuf + off, 12);
                 if (is_rot_f(rotf)) {
@@ -721,8 +725,9 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
         e->y = pos[1];
         e->z = pos[2];
 
-        if (!e->moved) continue;
-        if (frame - e->last_move_frame > MOVER_FORGET) continue;
+        bool warmup = (frame < 500);
+        if (!warmup && !e->moved) continue;
+        if (!warmup && frame - e->last_move_frame > MOVER_FORGET) continue;
 
         vec3 feet = vec3_make(pos[0], pos[1], pos[2]);
         vec3 head = vec3_make(pos[0], pos[1], pos[2] + CHAR_HEIGHT);
@@ -839,9 +844,12 @@ static void run_loop(void)
                 if (g_ents[i].fail <= FAIL_LIMIT) alive++;
                 if (g_ents[i].moved) movers++;
             }
-            fprintf(stderr, "[f%d] ent=%d alive=%d movers=%d drawn=%d cam=%s fov=%.0f\n",
+            fprintf(stderr, "[f%d] ent=%d alive=%d mov=%d drawn=%d cam=%s",
                     frame, g_nents, alive, movers, movers_shown,
-                    cam_ok ? "ok" : "NO", cam_ok ? fov : 0.0);
+                    cam_ok ? "ok" : "NO");
+            if (cam_ok)
+                fprintf(stderr, " rot=(%.1f,%.1f) fov=%.0f", cam_rot.pitch, cam_rot.yaw, fov);
+            fprintf(stderr, "\n");
         }
 
         /* periodic re-discovery with safety: don't discard on 0 results */
@@ -890,7 +898,7 @@ int main(void)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v2 ===\n");
+    fprintf(stderr, "=== ojbsd v3 ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -956,9 +964,34 @@ int main(void)
             continue;
         }
 
+        /* diff phase: wait 3s, re-read positions, count movers */
+        fprintf(stderr, "  verifica posizioni (3s)...\n");
+        sleep(3);
+        {
+            int nmov = 0;
+            for (int i = 0; i < g_nents; i++) {
+                double pos[3];
+                if (!mem_read(&g_tgt, g_ents[i].sub + g_ents[i].pos_off, pos, 24))
+                    continue;
+                if (!valid_pos(pos[0], pos[1], pos[2])) continue;
+                double d = fabs(pos[0] - g_ents[i].x) +
+                           fabs(pos[1] - g_ents[i].y) +
+                           fabs(pos[2] - g_ents[i].z);
+                if (d > 1.0) {
+                    g_ents[i].moved = true;
+                    g_ents[i].last_move_frame = 0;
+                    g_ents[i].x = pos[0];
+                    g_ents[i].y = pos[1];
+                    g_ents[i].z = pos[2];
+                    nmov++;
+                }
+            }
+            fprintf(stderr, "  movers dopo diff: %d / %d\n", nmov, g_nents);
+        }
+
         find_camera();
 
-        fprintf(stderr, "\n=== LOOP: %d entita | camera %s ===\n",
+        fprintf(stderr, "\n=== LOOP: %d entita | camera %s | warmup 20s ===\n",
                 g_nents, g_cam_found ? "OK" : "NO");
         run_loop();
 
