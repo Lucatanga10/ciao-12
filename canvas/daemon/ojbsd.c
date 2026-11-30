@@ -1,9 +1,9 @@
 /*
- * ojbsd v5 — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v6 — real-time ESP daemon for Fortnite Android (build CL-60803671)
  *
- * v5: preferred position offsets (0x200 first), vtable check removed on subs,
- *     camera rotation scan near FOV in PCM (strategy 1.5), camera static
- *     detection with auto re-scan, always re-scan camera on rediscovery.
+ * v6: relaxed rotation validation (yaw ±720), PCM hex dump diagnostic,
+ *     camera blacklist (skip static offsets on re-scan), preferred offsets only
+ *     (no fallback scan), position dedup, self-entity filter.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -349,6 +349,18 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
                 memcpy(&y, sbuf + poff + 8, 8);
                 memcpy(&z, sbuf + poff + 16, 8);
                 if (!valid_pos(x, y, z)) continue;
+                /* position dedup: skip if within 1m of an existing entity */
+                bool pos_dup = false;
+                for (int di = 0; di < g_nents; di++) {
+                    double dx = fabs(x - g_ents[di].x);
+                    double dy = fabs(y - g_ents[di].y);
+                    double dz = fabs(z - g_ents[di].z);
+                    if (dx < 100.0 && dy < 100.0 && dz < 100.0) {
+                        pos_dup = true;
+                        break;
+                    }
+                }
+                if (pos_dup) continue;
                 g_ents[g_nents].sub = sub;
                 g_ents[g_nents].pos_off = (uint16_t)poff;
                 g_ents[g_nents].x = x;
@@ -363,33 +375,7 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
                 got = true;
             }
 
-            if (!got) {
-                for (int poff = 0x100; poff + 24 <= SBUF_SZ; poff += 8) {
-                    if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
-                    bool skip = false;
-                    for (int pi = 0; pi < 6; pi++)
-                        if (poff == pref[pi]) { skip = true; break; }
-                    if (skip) continue;
-
-                    double x, y, z;
-                    memcpy(&x, sbuf + poff, 8);
-                    memcpy(&y, sbuf + poff + 8, 8);
-                    memcpy(&z, sbuf + poff + 16, 8);
-                    if (!valid_pos(x, y, z)) continue;
-                    g_ents[g_nents].sub = sub;
-                    g_ents[g_nents].pos_off = (uint16_t)poff;
-                    g_ents[g_nents].x = x;
-                    g_ents[g_nents].y = y;
-                    g_ents[g_nents].z = z;
-                    g_ents[g_nents].moved = false;
-                    g_ents[g_nents].last_move_frame = 0;
-                    g_ents[g_nents].fail = 0;
-                    g_nents++;
-                    found++;
-                    subs_hit++;
-                    break;
-                }
-            }
+            (void)got;
         }
     }
 
@@ -536,16 +522,36 @@ static bool is_cam_pos(const double *v, double ref_x, double ref_y)
 static bool is_rot_d(const double *v)
 {
     if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) return false;
-    return fabs(v[0]) <= 90.0 && fabs(v[1]) <= 360.0 && fabs(v[2]) <= 30.0;
+    return fabs(v[0]) <= 90.0 && fabs(v[1]) <= 720.0 && fabs(v[2]) <= 90.0;
 }
 
 static bool is_rot_f(const float *v)
 {
     if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) return false;
-    return fabsf(v[0]) <= 90.0f && fabsf(v[1]) <= 360.0f && fabsf(v[2]) <= 30.0f;
+    return fabsf(v[0]) <= 90.0f && fabsf(v[1]) <= 720.0f && fabsf(v[2]) <= 90.0f;
 }
 
 /* ---- camera finding ---- */
+
+static int  g_cam_blacklist[8];
+static int  g_cam_bl_count = 0;
+static bool g_cam_bl_in_pc[8];
+
+static bool cam_is_blacklisted(int off, bool in_pc)
+{
+    for (int i = 0; i < g_cam_bl_count; i++)
+        if (g_cam_blacklist[i] == off && g_cam_bl_in_pc[i] == in_pc) return true;
+    return false;
+}
+
+static void cam_blacklist_add(int off, bool in_pc)
+{
+    if (g_cam_bl_count < 8 && !cam_is_blacklisted(off, in_pc)) {
+        g_cam_blacklist[g_cam_bl_count] = off;
+        g_cam_bl_in_pc[g_cam_bl_count] = in_pc;
+        g_cam_bl_count++;
+    }
+}
 
 static void find_camera(void)
 {
@@ -553,6 +559,43 @@ static void find_camera(void)
     median_ent_pos(&ref_x, &ref_y);
 
     g_cam_found = false;
+
+    /* diagnostic: dump PCM bytes near FOV */
+    {
+        int start = (int)OFF_FOV - 64;
+        if (start < 0) start = 0;
+        uint8_t dump[80];
+        int dlen = 80;
+        if (mem_read(&g_tgt, g_pcm + start, dump, dlen)) {
+            fprintf(stderr, "  [pcm_dump] PCM+0x%x..+0x%x:\n", start, start + dlen);
+            for (int row = 0; row < dlen; row += 16) {
+                fprintf(stderr, "    +0x%04x:", start + row);
+                for (int b = 0; b < 16 && row + b < dlen; b++)
+                    fprintf(stderr, " %02x", dump[row + b]);
+                fprintf(stderr, "\n");
+            }
+            /* interpret as floats near FOV */
+            for (int fi = 0; fi + 12 <= dlen; fi += 4) {
+                float fv[3];
+                memcpy(fv, dump + fi, 12);
+                if (isfinite(fv[0]) && isfinite(fv[1]) && isfinite(fv[2]) &&
+                    fabsf(fv[0]) <= 720.f && fabsf(fv[1]) <= 720.f && fabsf(fv[2]) <= 720.f &&
+                    (fabsf(fv[0]) > 0.01f || fabsf(fv[1]) > 0.01f))
+                    fprintf(stderr, "    +0x%04x as f3: (%.2f, %.2f, %.2f)\n",
+                            start + fi, fv[0], fv[1], fv[2]);
+            }
+            /* interpret as doubles near FOV */
+            for (int di = 0; di + 24 <= dlen; di += 8) {
+                double dv[3];
+                memcpy(dv, dump + di, 24);
+                if (isfinite(dv[0]) && isfinite(dv[1]) && isfinite(dv[2]) &&
+                    fabs(dv[0]) <= 720.0 && fabs(dv[1]) <= 720.0 && fabs(dv[2]) <= 720.0 &&
+                    (fabs(dv[0]) > 0.01 || fabs(dv[1]) > 0.01))
+                    fprintf(stderr, "    +0x%04x as d3: (%.2f, %.2f, %.2f)\n",
+                            start + di, dv[0], dv[1], dv[2]);
+            }
+        }
+    }
 
     /* strategy 1: pos+rot adjacent near FOV */
     for (int delta = 48; delta <= 128; delta += 8) {
@@ -663,6 +706,7 @@ static void find_camera(void)
         uint8_t pcbuf[0x600];
         if (mem_read(&g_tgt, g_pc, pcbuf, sizeof(pcbuf))) {
             for (int off = 0x200; off + 24 <= 0x600; off += 8) {
+                if (cam_is_blacklisted(off, true)) continue;
                 double rot[3];
                 memcpy(rot, pcbuf + off, 24);
                 if (is_rot_d(rot) &&
@@ -678,6 +722,7 @@ static void find_camera(void)
                 }
             }
             for (int off = 0x200; off + 12 <= 0x600; off += 4) {
+                if (cam_is_blacklisted(off, true)) continue;
                 float rotf[3];
                 memcpy(rotf, pcbuf + off, 12);
                 if (is_rot_f(rotf) &&
@@ -792,6 +837,12 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
         e->x = pos[0];
         e->y = pos[1];
         e->z = pos[2];
+
+        /* skip self-entity: within 300 UU (~3m) of camera */
+        double sdx = pos[0] - cam_pos.x;
+        double sdy = pos[1] - cam_pos.y;
+        double sdz = pos[2] - cam_pos.z;
+        if (sdx*sdx + sdy*sdy + sdz*sdz < 300.0*300.0) continue;
 
         vec3 feet = vec3_make(pos[0], pos[1], pos[2]);
         vec3 head = vec3_make(pos[0], pos[1], pos[2] + CHAR_HEIGHT);
@@ -915,8 +966,10 @@ static void run_loop(void)
             prev_rot_pitch = cam_rot.pitch;
             prev_rot_yaw = cam_rot.yaw;
             if (cam_static_count >= 250) {
-                fprintf(stderr, "[cam] rotation static for %d frames, re-scanning\n",
-                        cam_static_count);
+                fprintf(stderr, "[cam] rotation static for %d frames, blacklisting %s+0x%x, re-scanning\n",
+                        cam_static_count,
+                        g_cam_rot_in_pc ? "PC" : "PCM", g_cam_rot_off);
+                cam_blacklist_add(g_cam_rot_off, g_cam_rot_in_pc);
                 g_cam_found = false;
                 find_camera();
                 cam_static_count = 0;
