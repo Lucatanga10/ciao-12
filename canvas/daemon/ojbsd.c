@@ -1,10 +1,9 @@
 /*
- * ojbsd — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v2 — real-time ESP daemon for Fortnite Android (build CL-60803671)
  *
- * Phase 1 — discovery: GWorld chain walk, PersistentLevel + streaming cells,
- *           entity collection via confirmed +0xC8/+0x200 position path.
- * Phase 2 — loop: read positions at ~25 fps, project to screen, send boxes
- *           over abstract Unix socket to the overlay APK.
+ * v2: broad entity scan (all sub-offsets + all position offsets in sub buffer),
+ *     per-entity position offset, range-based vtable check, extended camera scan,
+ *     first-mover camera fallback, rediscovery safety.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -40,21 +39,16 @@
 /* [pcm+0x15B0 | build CL-60803671-Android | heapscan v8 | verified live: 79.5] */
 #define OFF_FOV      0x15B0
 
-/* position path: actor+SUB_OFF → sub-object pointer; sub+POS_OFF → 3 doubles */
-/* [+0xc8/+0x200 | heapscan v8 dominant pattern | 18 mover count] */
-#define SUB_OFF_A    0xC8
-#define SUB_OFF_B    0xD0
-#define POS_OFF_A    0x200
-#define POS_OFF_B    0x100
-
 /* ---- tunables ---- */
 
 #define PACKAGE      "com.epicgames.fortnite"
 #define MODULE       "libUnreal.so"
-#define MAX_ENTS     200
-#define MAX_PAGES    512
-#define MAX_ACTORS   6000
+#define MAX_ENTS     500
+#define MAX_ACTORS   3000
 #define MAX_CELLS    30
+#define ABUF_SZ      0x200
+#define SBUF_SZ      0x300
+#define MAX_SUBS_PER_ACTOR 3
 #define CHAR_HEIGHT  190.0
 #define MIN_BOX_PX   3.0f
 #define FRAME_US     40000
@@ -66,10 +60,9 @@
 
 /* ---- types ---- */
 
-typedef struct { uint64_t lo, hi; } page_t;
-
 typedef struct {
     uint64_t sub;
+    uint16_t pos_off;
     double   x, y, z;
     bool     moved;
     int      last_move_frame;
@@ -81,8 +74,6 @@ typedef struct {
 static volatile sig_atomic_t g_run = 1;
 
 static mem_target g_tgt;
-static page_t     g_pages[MAX_PAGES];
-static int        g_npages;
 
 static uint64_t g_world, g_pc, g_pcm;
 static double   g_fov;
@@ -99,38 +90,6 @@ static bool g_cam_rot_float;
 /* ---- signal ---- */
 
 static void on_sig(int s) { (void)s; g_run = 0; }
-
-/* ---- module pages for vtable check ---- */
-
-static int collect_pages(pid_t pid, const char *name, page_t *out, int mx)
-{
-    char path[64];
-    char line[512];
-    FILE *f;
-    int n = 0;
-
-    snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
-    f = fopen(path, "r");
-    if (!f) return 0;
-    while (fgets(line, sizeof(line), f) && n < mx) {
-        uint64_t lo, hi;
-        if (!strstr(line, name)) continue;
-        if (sscanf(line, "%lx-%lx", &lo, &hi) == 2) {
-            out[n].lo = lo;
-            out[n].hi = hi;
-            n++;
-        }
-    }
-    fclose(f);
-    return n;
-}
-
-static bool in_mod(uint64_t a)
-{
-    for (int i = 0; i < g_npages; i++)
-        if (a >= g_pages[i].lo && a < g_pages[i].hi) return true;
-    return false;
-}
 
 /* ---- PID finder (multi-process aware) ---- */
 
@@ -199,7 +158,21 @@ static bool valid_pos(double x, double y, double z)
     return (fabs(x) > 50) + (fabs(y) > 50) + (fabs(z) > 50) >= 2;
 }
 
-/* ---- diversity scoring ---- */
+/* ---- string filter (avoids false positions from string data) ---- */
+
+static bool looks_like_string(const uint8_t *buf, int off, int len)
+{
+    int printable = 0, total = 0;
+    int s = (off > 16) ? off - 16 : 0;
+    int e = (off + 28 < len) ? off + 28 : len;
+    for (int i = s; i < e; i++) {
+        total++;
+        if ((buf[i] >= 0x20 && buf[i] <= 0x7E) || buf[i] == 0) printable++;
+    }
+    return total > 0 && printable * 100 / total > 65;
+}
+
+/* ---- diversity scoring (range-based vtable check) ---- */
 
 static int score_div(uint64_t arr_data, uint32_t cnt)
 {
@@ -213,7 +186,7 @@ static int score_div(uint64_t arr_data, uint32_t cnt)
         uint64_t vt;
         if (!ptr_ok(buf[i])) continue;
         if (!mem_read(&g_tgt, buf[i], &vt, 8)) continue;
-        if (!in_mod(vt)) continue;
+        if (!mem_in_module(&g_tgt, vt)) continue;
         bool dup = false;
         for (int j = 0; j < nu; j++) if (uv[j] == vt) { dup = true; break; }
         if (!dup && nu < 100) uv[nu++] = vt;
@@ -269,17 +242,17 @@ static uint64_t find_pl(tarr_t *best)
 
         int bdiv = 0;
         for (int ao = 0; ao + 16 <= 0x600; ao += 8) {
-            uint64_t dp; uint32_t cnt, cap;
+            uint64_t dp; uint32_t cnt2, cap;
             memcpy(&dp, lb + ao, 8);
-            memcpy(&cnt, lb + ao + 8, 4);
+            memcpy(&cnt2, lb + ao + 8, 4);
             memcpy(&cap, lb + ao + 12, 4);
-            if (!ptr_ok(dp) || cnt < 10 || cnt > 50000 || cap < cnt || cap > 100000) continue;
+            if (!ptr_ok(dp) || cnt2 < 10 || cnt2 > 50000 || cap < cnt2 || cap > 100000) continue;
             uint64_t el[3];
             if (!mem_read(&g_tgt, dp, el, 24)) continue;
             int v = 0;
             for (int j = 0; j < 3; j++) if (ptr_ok(el[j])) v++;
             if (v < 2) continue;
-            int d = score_div(dp, cnt);
+            int d = score_div(dp, cnt2);
             if (d > bdiv) bdiv = d;
         }
         pls[npl].addr = cand;
@@ -299,18 +272,18 @@ static uint64_t find_pl(tarr_t *best)
     int narr = 0;
 
     for (int ao = 0; ao + 16 <= 0x600 && narr < 30; ao += 8) {
-        uint64_t dp; uint32_t cnt, cap;
+        uint64_t dp; uint32_t cnt2, cap;
         memcpy(&dp, lb + ao, 8);
-        memcpy(&cnt, lb + ao + 8, 4);
+        memcpy(&cnt2, lb + ao + 8, 4);
         memcpy(&cap, lb + ao + 12, 4);
-        if (!ptr_ok(dp) || cnt < 10 || cnt > 50000 || cap < cnt || cap > 100000) continue;
+        if (!ptr_ok(dp) || cnt2 < 10 || cnt2 > 50000 || cap < cnt2 || cap > 100000) continue;
         uint64_t el[5];
         if (!mem_read(&g_tgt, dp, el, 40)) continue;
         int v = 0;
         for (int j = 0; j < 5; j++) if (ptr_ok(el[j])) v++;
         if (v < 3) continue;
-        int d = score_div(dp, cnt);
-        arrs[narr++] = (tarr_t){dp, cnt, d, ao};
+        int d = score_div(dp, cnt2);
+        arrs[narr++] = (tarr_t){dp, cnt2, d, ao};
     }
 
     int bi = -1;
@@ -324,7 +297,7 @@ static uint64_t find_pl(tarr_t *best)
     return pls[bp].addr;
 }
 
-/* ---- entity collection (focused path: +0xC8 → +0x200) ---- */
+/* ---- entity collection (broad scan: all sub-offsets, all pos-offsets) ---- */
 
 static int collect_ents(uint64_t arr_data, uint32_t cnt)
 {
@@ -337,40 +310,54 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
 
     for (uint32_t i = 0; i < n && g_nents < MAX_ENTS; i++) {
         if (!ptr_ok(actors[i])) continue;
+
         uint64_t vt;
         if (!mem_read(&g_tgt, actors[i], &vt, 8)) continue;
-        if (!in_mod(vt)) continue;
+        if (!mem_in_module(&g_tgt, vt)) continue;
 
-        static const uint16_t sub_offs[] = { SUB_OFF_A, SUB_OFF_B };
-        static const uint16_t pos_offs[] = { POS_OFF_A, POS_OFF_B };
+        uint8_t abuf[ABUF_SZ];
+        if (!mem_read(&g_tgt, actors[i], abuf, ABUF_SZ)) continue;
 
-        for (int si = 0; si < 2 && g_nents < MAX_ENTS; si++) {
+        int subs_hit = 0;
+
+        for (int soff = 0x28; soff + 8 <= ABUF_SZ &&
+             subs_hit < MAX_SUBS_PER_ACTOR && g_nents < MAX_ENTS; soff += 8) {
             uint64_t sub;
-            if (!rptr(actors[i] + sub_offs[si], &sub)) continue;
-            if (in_mod(sub) || sub == actors[i]) continue;
+            memcpy(&sub, abuf + soff, 8);
+            if (!ptr_ok(sub) || mem_in_module(&g_tgt, sub) || sub == actors[i])
+                continue;
 
-            for (int pi = 0; pi < 2; pi++) {
-                double pos[3];
-                if (!mem_read(&g_tgt, sub + pos_offs[pi], pos, 24)) continue;
-                if (!valid_pos(pos[0], pos[1], pos[2])) continue;
+            bool dup = false;
+            for (int j = 0; j < g_nents; j++) {
+                if (g_ents[j].sub == sub) { dup = true; break; }
+            }
+            if (dup) continue;
 
-                bool dup = false;
-                for (int j = 0; j < g_nents; j++)
-                    if (g_ents[j].sub == sub) { dup = true; break; }
-                if (dup) goto next_sub;
+            uint8_t sbuf[SBUF_SZ];
+            if (!mem_read(&g_tgt, sub, sbuf, SBUF_SZ)) continue;
+
+            for (int poff = 0; poff + 24 <= SBUF_SZ; poff += 8) {
+                if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
+
+                double x, y, z;
+                memcpy(&x, sbuf + poff, 8);
+                memcpy(&y, sbuf + poff + 8, 8);
+                memcpy(&z, sbuf + poff + 16, 8);
+                if (!valid_pos(x, y, z)) continue;
 
                 g_ents[g_nents].sub = sub;
-                g_ents[g_nents].x = pos[0];
-                g_ents[g_nents].y = pos[1];
-                g_ents[g_nents].z = pos[2];
+                g_ents[g_nents].pos_off = (uint16_t)poff;
+                g_ents[g_nents].x = x;
+                g_ents[g_nents].y = y;
+                g_ents[g_nents].z = z;
                 g_ents[g_nents].moved = false;
                 g_ents[g_nents].last_move_frame = 0;
                 g_ents[g_nents].fail = 0;
                 g_nents++;
                 found++;
-                goto next_sub;
+                subs_hit++;
+                break;
             }
-            next_sub:;
         }
     }
 
@@ -391,14 +378,14 @@ static uint64_t find_dom_vt(uint64_t arr_data, uint32_t cnt)
     mem_read(&g_tgt, arr_data, actors, n * 8);
 
     for (uint32_t i = 0; i < n; i++) {
-        uint64_t vt;
+        uint64_t vt2;
         if (!ptr_ok(actors[i])) continue;
-        if (!mem_read(&g_tgt, actors[i], &vt, 8)) continue;
-        if (!in_mod(vt)) continue;
+        if (!mem_read(&g_tgt, actors[i], &vt2, 8)) continue;
+        if (!mem_in_module(&g_tgt, vt2)) continue;
         int f = -1;
-        for (int v = 0; v < nvt; v++) if (vts[v] == vt) { f = v; break; }
+        for (int v = 0; v < nvt; v++) if (vts[v] == vt2) { f = v; break; }
         if (f >= 0) vtc[f]++;
-        else if (nvt < 200) { vts[nvt] = vt; vtc[nvt] = 1; nvt++; }
+        else if (nvt < 200) { vts[nvt] = vt2; vtc[nvt] = 1; nvt++; }
     }
     free(actors);
 
@@ -423,9 +410,9 @@ static int follow_cells(tarr_t *pl_arr, uint64_t dom_vt)
     mem_read(&g_tgt, pl_arr->data, actors, n * 8);
 
     for (uint32_t i = 0; i < n && ng0 < 100; i++) {
-        uint64_t vt;
+        uint64_t vt2;
         if (!ptr_ok(actors[i])) continue;
-        if (mem_read(&g_tgt, actors[i], &vt, 8) && vt == dom_vt)
+        if (mem_read(&g_tgt, actors[i], &vt2, 8) && vt2 == dom_vt)
             g0[ng0++] = actors[i];
     }
     free(actors);
@@ -441,7 +428,8 @@ static int follow_cells(tarr_t *pl_arr, uint64_t dom_vt)
         for (int off = 0x20; off + 8 <= 0x600; off += 8) {
             uint64_t ptr;
             memcpy(&ptr, abuf + off, 8);
-            if (!ptr_ok(ptr) || ptr == g0[gi] || in_mod(ptr)) continue;
+            if (!ptr_ok(ptr) || ptr == g0[gi] || mem_in_module(&g_tgt, ptr))
+                continue;
 
             uint8_t tbuf[0x600];
             if (!mem_read(&g_tgt, ptr, tbuf, sizeof(tbuf))) continue;
@@ -452,7 +440,8 @@ static int follow_cells(tarr_t *pl_arr, uint64_t dom_vt)
                 memcpy(&dp, tbuf + tao, 8);
                 memcpy(&tc, tbuf + tao + 8, 4);
                 memcpy(&tcap, tbuf + tao + 12, 4);
-                if (!ptr_ok(dp) || tc < 15 || tc > 50000 || tcap < tc || tcap > 100000) continue;
+                if (!ptr_ok(dp) || tc < 15 || tc > 50000 || tcap < tc || tcap > 100000)
+                    continue;
 
                 bool s = false;
                 for (int k = 0; k < nseen; k++) if (seen[k] == dp) { s = true; break; }
@@ -484,7 +473,7 @@ static int follow_cells(tarr_t *pl_arr, uint64_t dom_vt)
     return cells;
 }
 
-/* ---- camera finding ---- */
+/* ---- camera helpers ---- */
 
 static void median_ent_pos(double *mx, double *my)
 {
@@ -524,6 +513,8 @@ static bool is_rot_f(const float *v)
     return fabsf(v[0]) <= 90.0f && fabsf(v[1]) <= 360.0f && fabsf(v[2]) <= 30.0f;
 }
 
+/* ---- camera finding (extended scan: PCM to 0x4000, PC rot from 0x100) ---- */
+
 static void find_camera(void)
 {
     double ref_x, ref_y;
@@ -562,8 +553,8 @@ static void find_camera(void)
         }
     }
 
-    /* strategy 2: broad PCM scan */
-    for (int chunk = 0; chunk < 0x2000; chunk += 0x400) {
+    /* strategy 2: broad PCM scan (extended to 0x4000) */
+    for (int chunk = 0; chunk < 0x4000; chunk += 0x400) {
         uint8_t buf[0x400];
         if (!mem_read(&g_tgt, g_pcm + chunk, buf, sizeof(buf))) continue;
 
@@ -599,11 +590,11 @@ static void find_camera(void)
         }
     }
 
-    /* strategy 3: rotation in PC (ControlRotation), position from entities */
-    if (g_pc && g_nents > 0) {
+    /* strategy 3: rotation in PC (extended: 0x100..0x600), position from entities */
+    if (g_pc) {
         uint8_t pcbuf[0x600];
         if (mem_read(&g_tgt, g_pc, pcbuf, sizeof(pcbuf))) {
-            for (int off = 0x200; off + 24 <= 0x600; off += 8) {
+            for (int off = 0x100; off + 24 <= 0x600; off += 8) {
                 double rot[3];
                 memcpy(rot, pcbuf + off, 24);
                 if (is_rot_d(rot)) {
@@ -612,7 +603,20 @@ static void find_camera(void)
                     g_cam_rot_off = off;
                     g_cam_rot_in_pc = true;
                     g_cam_rot_float = false;
-                    fprintf(stderr, "  camera: ent0 pos, PC+0x%x rot\n", off);
+                    fprintf(stderr, "  camera: entita pos, PC+0x%x rot\n", off);
+                    return;
+                }
+            }
+            for (int off = 0x100; off + 12 <= 0x600; off += 4) {
+                float rotf[3];
+                memcpy(rotf, pcbuf + off, 12);
+                if (is_rot_f(rotf)) {
+                    g_cam_found = true;
+                    g_cam_pos_off = -1;
+                    g_cam_rot_off = off;
+                    g_cam_rot_in_pc = true;
+                    g_cam_rot_float = true;
+                    fprintf(stderr, "  camera: entita pos, PC+0x%x rot (f)\n", off);
                     return;
                 }
             }
@@ -622,7 +626,7 @@ static void find_camera(void)
     fprintf(stderr, "  camera: NON TROVATA\n");
 }
 
-/* ---- per-frame camera read ---- */
+/* ---- per-frame camera read (rotation first, then position with fallback) ---- */
 
 static bool read_cam(vec3 *pos, rot3 *rot, double *fov)
 {
@@ -633,18 +637,7 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov)
 
     if (!g_cam_found) return false;
 
-    if (g_cam_pos_off >= 0) {
-        double p[3];
-        if (!mem_read(&g_tgt, g_pcm + g_cam_pos_off, p, 24)) return false;
-        if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) return false;
-        *pos = vec3_make(p[0], p[1], p[2]);
-    } else {
-        if (g_nents > 0)
-            *pos = vec3_make(g_ents[0].x, g_ents[0].y, g_ents[0].z + 170.0);
-        else
-            return false;
-    }
-
+    /* rotation first — needed for position fallback */
     uint64_t rot_base = g_cam_rot_in_pc ? g_pc : g_pcm;
     if (g_cam_rot_float) {
         float r[3];
@@ -661,10 +654,42 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov)
         rot->yaw   = r[1];
         rot->roll  = r[2];
     }
+
+    /* position */
+    if (g_cam_pos_off >= 0) {
+        double p[3];
+        if (!mem_read(&g_tgt, g_pcm + g_cam_pos_off, p, 24)) return false;
+        if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) return false;
+        *pos = vec3_make(p[0], p[1], p[2]);
+    } else {
+        /* fallback: first moving entity, offset behind using rotation */
+        int best = -1;
+        for (int i = 0; i < g_nents; i++) {
+            if (g_ents[i].moved && g_ents[i].fail <= FAIL_LIMIT) {
+                best = i;
+                break;
+            }
+        }
+        if (best < 0) {
+            for (int i = 0; i < g_nents; i++) {
+                if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
+            }
+        }
+        if (best < 0) return false;
+
+        basis3 b = rot_to_basis(*rot);
+        double bk = 300.0, up = 150.0;
+        *pos = vec3_make(
+            g_ents[best].x - b.forward.x * bk + b.up.x * up,
+            g_ents[best].y - b.forward.y * bk + b.up.y * up,
+            g_ents[best].z - b.forward.z * bk + b.up.z * up
+        );
+    }
+
     return true;
 }
 
-/* ---- frame builder ---- */
+/* ---- frame builder (per-entity pos_off) ---- */
 
 static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
                        double sw, double sh, int frame,
@@ -677,7 +702,7 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
         if (e->fail > FAIL_LIMIT) continue;
 
         double pos[3];
-        if (!mem_read(&g_tgt, e->sub + POS_OFF_A, pos, 24) ||
+        if (!mem_read(&g_tgt, e->sub + e->pos_off, pos, 24) ||
             !valid_pos(pos[0], pos[1], pos[2])) {
             e->fail++;
             continue;
@@ -712,16 +737,16 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
         float cx = (float)((fs.x + hs.x) * 0.5);
 
         double dist = vec3_length(vec3_sub(feet, cam_pos));
-        int r, g, b;
+        int r, g, b2;
         if (dist < 5000.0) {
-            r = 0; g = 255; b = 0;
+            r = 0; g = 255; b2 = 0;
         } else if (dist < 15000.0) {
             double t = (dist - 5000.0) / 10000.0;
             r = (int)(255.0 * t);
             g = (int)(255.0 * (1.0 - t));
-            b = 0;
+            b2 = 0;
         } else {
-            r = 255; g = 0; b = 0;
+            r = 255; g = 0; b2 = 0;
         }
 
         esp_box *box = &boxes[count++];
@@ -729,7 +754,7 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
         box->right  = cx + bw * 0.5f;
         box->top    = (float)hs.y;
         box->bottom = (float)fs.y;
-        box->argb   = (int32_t)(0xFF000000u | ((unsigned)r << 16) | ((unsigned)g << 8) | (unsigned)b);
+        box->argb   = (int32_t)(0xFF000000u | ((unsigned)r << 16) | ((unsigned)g << 8) | (unsigned)b2);
         box->health = -1.0f;
 
         int dm = (int)(dist / 100.0);
@@ -749,7 +774,7 @@ static long usec_since(struct timespec *start)
            (now.tv_nsec - start->tv_nsec) / 1000L;
 }
 
-/* ---- main loop ---- */
+/* ---- main loop (with rediscovery safety) ---- */
 
 static void run_loop(void)
 {
@@ -809,21 +834,26 @@ static void run_loop(void)
         }
 
         if (frame > 0 && frame % STATS_FRAMES == 0) {
-            int alive = 0;
-            for (int i = 0; i < g_nents; i++)
+            int alive = 0, movers = 0;
+            for (int i = 0; i < g_nents; i++) {
                 if (g_ents[i].fail <= FAIL_LIMIT) alive++;
-            fprintf(stderr, "[f%d] ent=%d alive=%d drawn=%d cam=%s fov=%.0f\n",
-                    frame, g_nents, alive, movers_shown,
+                if (g_ents[i].moved) movers++;
+            }
+            fprintf(stderr, "[f%d] ent=%d alive=%d movers=%d drawn=%d cam=%s fov=%.0f\n",
+                    frame, g_nents, alive, movers, movers_shown,
                     cam_ok ? "ok" : "NO", cam_ok ? fov : 0.0);
         }
 
-        /* periodic re-discovery */
+        /* periodic re-discovery with safety: don't discard on 0 results */
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         double elapsed = (now.tv_sec - last_disc.tv_sec) +
                          (now.tv_nsec - last_disc.tv_nsec) * 1e-9;
         if (elapsed > REDISCOVER_S) {
-            int old = g_nents;
+            int saved_n = g_nents;
+            ent_t saved[MAX_ENTS];
+            memcpy(saved, g_ents, saved_n * sizeof(ent_t));
+
             tarr_t pl_arr;
             uint64_t pl = find_pl(&pl_arr);
             if (pl) {
@@ -831,7 +861,14 @@ static void run_loop(void)
                 collect_ents(pl_arr.data, pl_arr.cnt);
                 uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
                 if (dom) follow_cells(&pl_arr, dom);
-                fprintf(stderr, "[rediscover] %d -> %d ent\n", old, g_nents);
+
+                if (g_nents == 0 && saved_n > 0) {
+                    memcpy(g_ents, saved, saved_n * sizeof(ent_t));
+                    g_nents = saved_n;
+                    fprintf(stderr, "[rediscover] 0 nuove, tengo le vecchie %d\n", saved_n);
+                } else {
+                    fprintf(stderr, "[rediscover] %d -> %d ent\n", saved_n, g_nents);
+                }
             }
             if (!g_cam_found) find_camera();
             last_disc = now;
@@ -853,7 +890,7 @@ int main(void)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v1 ===\n");
+    fprintf(stderr, "=== ojbsd v2 ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -878,10 +915,9 @@ int main(void)
             sleep(3);
             continue;
         }
-        fprintf(stderr, "  base=0x%llx\n", (unsigned long long)g_tgt.module_base);
-
-        g_npages = collect_pages(pid, MODULE, g_pages, MAX_PAGES);
-        fprintf(stderr, "  pagine=%d\n", g_npages);
+        fprintf(stderr, "  base=0x%llx end=0x%llx\n",
+                (unsigned long long)g_tgt.module_base,
+                (unsigned long long)g_tgt.module_end);
 
         if (!walk_chain()) {
             fprintf(stderr, "  chain fallita (sei in partita?)\n");
@@ -902,12 +938,16 @@ int main(void)
             continue;
         }
 
+        fprintf(stderr, "  scansione ampia entita...\n");
         int from_pl = collect_ents(pl_arr.data, pl_arr.cnt);
         fprintf(stderr, "  PL: cnt=%u div=%d ent=%d\n", pl_arr.cnt, pl_arr.div, from_pl);
 
         uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
         int cells = 0;
-        if (dom) cells = follow_cells(&pl_arr, dom);
+        if (dom) {
+            fprintf(stderr, "  seguo celle...\n");
+            cells = follow_cells(&pl_arr, dom);
+        }
         fprintf(stderr, "  celle=%d | entita totali=%d\n", cells, g_nents);
 
         if (g_nents == 0) {
