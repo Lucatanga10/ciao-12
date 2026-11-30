@@ -601,26 +601,30 @@ static void find_camera(void)
             for (int off = 0x200; off + 24 <= 0x600; off += 8) {
                 double rot[3];
                 memcpy(rot, pcbuf + off, 24);
-                if (is_rot_d(rot)) {
+                if (is_rot_d(rot) &&
+                    (fabs(rot[0]) > 0.1 || fabs(rot[1]) > 0.1)) {
                     g_cam_found = true;
                     g_cam_pos_off = -1;
                     g_cam_rot_off = off;
                     g_cam_rot_in_pc = true;
                     g_cam_rot_float = false;
-                    fprintf(stderr, "  camera: entita pos, PC+0x%x rot\n", off);
+                    fprintf(stderr, "  camera: entita pos, PC+0x%x rot (%.1f,%.1f)\n",
+                            off, rot[0], rot[1]);
                     return;
                 }
             }
             for (int off = 0x200; off + 12 <= 0x600; off += 4) {
                 float rotf[3];
                 memcpy(rotf, pcbuf + off, 12);
-                if (is_rot_f(rotf)) {
+                if (is_rot_f(rotf) &&
+                    (fabsf(rotf[0]) > 0.1f || fabsf(rotf[1]) > 0.1f)) {
                     g_cam_found = true;
                     g_cam_pos_off = -1;
                     g_cam_rot_off = off;
                     g_cam_rot_in_pc = true;
                     g_cam_rot_float = true;
-                    fprintf(stderr, "  camera: entita pos, PC+0x%x rot (f)\n", off);
+                    fprintf(stderr, "  camera: entita pos, PC+0x%x rot (f)(%.1f,%.1f)\n",
+                            off, rotf[0], rotf[1]);
                     return;
                 }
             }
@@ -724,10 +728,6 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
         e->x = pos[0];
         e->y = pos[1];
         e->z = pos[2];
-
-        bool warmup = (frame < 500);
-        if (!warmup && !e->moved) continue;
-        if (!warmup && frame - e->last_move_frame > MOVER_FORGET) continue;
 
         vec3 feet = vec3_make(pos[0], pos[1], pos[2]);
         vec3 head = vec3_make(pos[0], pos[1], pos[2] + CHAR_HEIGHT);
@@ -870,12 +870,26 @@ static void run_loop(void)
                 uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
                 if (dom) follow_cells(&pl_arr, dom);
 
-                if (g_nents == 0 && saved_n > 0) {
-                    memcpy(g_ents, saved, saved_n * sizeof(ent_t));
-                    g_nents = saved_n;
-                    fprintf(stderr, "[rediscover] 0 nuove, tengo le vecchie %d\n", saved_n);
-                } else {
-                    fprintf(stderr, "[rediscover] %d -> %d ent\n", saved_n, g_nents);
+                {
+                    int new_n = g_nents;
+                    for (int si = 0; si < saved_n && g_nents < MAX_ENTS; si++) {
+                        if (saved[si].fail > FAIL_LIMIT) continue;
+                        bool dup = false;
+                        for (int nj = 0; nj < new_n; nj++) {
+                            if (g_ents[nj].sub == saved[si].sub) {
+                                g_ents[nj].moved = saved[si].moved;
+                                g_ents[nj].last_move_frame = saved[si].last_move_frame;
+                                g_ents[nj].x = saved[si].x;
+                                g_ents[nj].y = saved[si].y;
+                                g_ents[nj].z = saved[si].z;
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) g_ents[g_nents++] = saved[si];
+                    }
+                    fprintf(stderr, "[rediscover] new=%d merged=%d\n",
+                            new_n, g_nents);
                 }
             }
             if (!g_cam_found) find_camera();
@@ -898,7 +912,7 @@ int main(void)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v3 ===\n");
+    fprintf(stderr, "=== ojbsd v4 ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -991,7 +1005,7 @@ int main(void)
 
         find_camera();
 
-        fprintf(stderr, "\n=== LOOP: %d entita | camera %s | warmup 20s ===\n",
+        fprintf(stderr, "\n=== LOOP: %d entita | camera %s ===\n",
                 g_nents, g_cam_found ? "OK" : "NO");
         run_loop();
 
