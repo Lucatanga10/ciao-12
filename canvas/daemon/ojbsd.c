@@ -1,9 +1,9 @@
 /*
- * ojbsd v2 — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v5 — real-time ESP daemon for Fortnite Android (build CL-60803671)
  *
- * v2: broad entity scan (all sub-offsets + all position offsets in sub buffer),
- *     per-entity position offset, range-based vtable check, extended camera scan,
- *     first-mover camera fallback, rediscovery safety.
+ * v5: preferred position offsets (0x200 first), vtable check removed on subs,
+ *     camera rotation scan near FOV in PCM (strategy 1.5), camera static
+ *     detection with auto re-scan, always re-scan camera on rediscovery.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -47,8 +47,8 @@
 #define MAX_ACTORS   3000
 #define MAX_CELLS    30
 #define ABUF_SZ      0x200
-#define SBUF_SZ      0x300
-#define MAX_SUBS_PER_ACTOR 3
+#define SBUF_SZ      0x500
+#define MAX_SUBS_PER_ACTOR 4
 #define CHAR_HEIGHT  190.0
 #define MIN_BOX_PX   3.0f
 #define FRAME_US     40000
@@ -336,19 +336,19 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
             uint8_t sbuf[SBUF_SZ];
             if (!mem_read(&g_tgt, sub, sbuf, SBUF_SZ)) continue;
 
-            uint64_t sub_vt;
-            memcpy(&sub_vt, sbuf, 8);
-            if (!ptr_ok(sub_vt) || !mem_in_module(&g_tgt, sub_vt)) continue;
+            /* prefer known-good position offsets first, then scan rest */
+            static const int pref[] = {0x200, 0x1A0, 0x1A8, 0x1B0, 0x208, 0x100};
+            bool got = false;
 
-            for (int poff = 0; poff + 24 <= SBUF_SZ; poff += 8) {
+            for (int pi = 0; pi < 6 && !got; pi++) {
+                int poff = pref[pi];
+                if (poff + 24 > SBUF_SZ) continue;
                 if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
-
                 double x, y, z;
                 memcpy(&x, sbuf + poff, 8);
                 memcpy(&y, sbuf + poff + 8, 8);
                 memcpy(&z, sbuf + poff + 16, 8);
                 if (!valid_pos(x, y, z)) continue;
-
                 g_ents[g_nents].sub = sub;
                 g_ents[g_nents].pos_off = (uint16_t)poff;
                 g_ents[g_nents].x = x;
@@ -360,7 +360,35 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
                 g_nents++;
                 found++;
                 subs_hit++;
-                break;
+                got = true;
+            }
+
+            if (!got) {
+                for (int poff = 0x100; poff + 24 <= SBUF_SZ; poff += 8) {
+                    if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
+                    bool skip = false;
+                    for (int pi = 0; pi < 6; pi++)
+                        if (poff == pref[pi]) { skip = true; break; }
+                    if (skip) continue;
+
+                    double x, y, z;
+                    memcpy(&x, sbuf + poff, 8);
+                    memcpy(&y, sbuf + poff + 8, 8);
+                    memcpy(&z, sbuf + poff + 16, 8);
+                    if (!valid_pos(x, y, z)) continue;
+                    g_ents[g_nents].sub = sub;
+                    g_ents[g_nents].pos_off = (uint16_t)poff;
+                    g_ents[g_nents].x = x;
+                    g_ents[g_nents].y = y;
+                    g_ents[g_nents].z = z;
+                    g_ents[g_nents].moved = false;
+                    g_ents[g_nents].last_move_frame = 0;
+                    g_ents[g_nents].fail = 0;
+                    g_nents++;
+                    found++;
+                    subs_hit++;
+                    break;
+                }
             }
         }
     }
@@ -517,7 +545,7 @@ static bool is_rot_f(const float *v)
     return fabsf(v[0]) <= 90.0f && fabsf(v[1]) <= 360.0f && fabsf(v[2]) <= 30.0f;
 }
 
-/* ---- camera finding (extended scan: PCM to 0x4000, PC rot from 0x100) ---- */
+/* ---- camera finding ---- */
 
 static void find_camera(void)
 {
@@ -526,7 +554,7 @@ static void find_camera(void)
 
     g_cam_found = false;
 
-    /* strategy 1: computed offset from known FOV */
+    /* strategy 1: pos+rot adjacent near FOV */
     for (int delta = 48; delta <= 128; delta += 8) {
         int po = (int)OFF_FOV - delta;
         if (po < 0) break;
@@ -536,23 +564,59 @@ static void find_camera(void)
 
         int ro = po + 24;
         double rot[3];
-        if (mem_read(&g_tgt, g_pcm + ro, rot, 24) && is_rot_d(rot)) {
+        if (mem_read(&g_tgt, g_pcm + ro, rot, 24) && is_rot_d(rot) &&
+            (fabs(rot[0]) > 0.1 || fabs(rot[1]) > 0.1)) {
             g_cam_found = true;
             g_cam_pos_off = po;
             g_cam_rot_off = ro;
             g_cam_rot_in_pc = false;
             g_cam_rot_float = false;
-            fprintf(stderr, "  camera: PCM+0x%x pos, PCM+0x%x rot (d)\n", po, ro);
+            fprintf(stderr, "  camera: PCM+0x%x pos, PCM+0x%x rot (d)(%.1f,%.1f)\n",
+                    po, ro, rot[0], rot[1]);
             return;
         }
         float rotf[3];
-        if (mem_read(&g_tgt, g_pcm + ro, rotf, 12) && is_rot_f(rotf)) {
+        if (mem_read(&g_tgt, g_pcm + ro, rotf, 12) && is_rot_f(rotf) &&
+            (fabsf(rotf[0]) > 0.1f || fabsf(rotf[1]) > 0.1f)) {
             g_cam_found = true;
             g_cam_pos_off = po;
             g_cam_rot_off = ro;
             g_cam_rot_in_pc = false;
             g_cam_rot_float = true;
-            fprintf(stderr, "  camera: PCM+0x%x pos, PCM+0x%x rot (f)\n", po, ro);
+            fprintf(stderr, "  camera: PCM+0x%x pos, PCM+0x%x rot (f)(%.1f,%.1f)\n",
+                    po, ro, rotf[0], rotf[1]);
+            return;
+        }
+    }
+
+    /* strategy 1.5: rotation-only near FOV in PCM, position from entities.
+       UE5 FMinimalViewInfo: Location(24b) Rotation(24b) FOV(4b).
+       FOV at OFF_FOV → Rotation at OFF_FOV-24 (doubles) or OFF_FOV-12 (floats). */
+    for (int delta = 8; delta <= 80; delta += 4) {
+        int ro = (int)OFF_FOV - delta;
+        if (ro < 0) break;
+        double rot[3];
+        if (mem_read(&g_tgt, g_pcm + ro, rot, 24) && is_rot_d(rot) &&
+            (fabs(rot[0]) > 0.1 || fabs(rot[1]) > 0.1)) {
+            g_cam_found = true;
+            g_cam_pos_off = -1;
+            g_cam_rot_off = ro;
+            g_cam_rot_in_pc = false;
+            g_cam_rot_float = false;
+            fprintf(stderr, "  camera: PCM+0x%x rot (d)(%.1f,%.1f), entita pos\n",
+                    ro, rot[0], rot[1]);
+            return;
+        }
+        float rotf[3];
+        if (mem_read(&g_tgt, g_pcm + ro, rotf, 12) && is_rot_f(rotf) &&
+            (fabsf(rotf[0]) > 0.1f || fabsf(rotf[1]) > 0.1f)) {
+            g_cam_found = true;
+            g_cam_pos_off = -1;
+            g_cam_rot_off = ro;
+            g_cam_rot_in_pc = false;
+            g_cam_rot_float = true;
+            fprintf(stderr, "  camera: PCM+0x%x rot (f)(%.1f,%.1f), entita pos\n",
+                    ro, rotf[0], rotf[1]);
             return;
         }
     }
@@ -788,6 +852,8 @@ static void run_loop(void)
 
     int frame = 0;
     int movers_shown = 0;
+    double prev_rot_pitch = 0, prev_rot_yaw = 0;
+    int cam_static_count = 0;
     struct timespec last_disc;
     clock_gettime(CLOCK_MONOTONIC, &last_disc);
 
@@ -836,6 +902,25 @@ static void run_loop(void)
             size_t elen = proto_encode_frame(NULL, 0, empty, sizeof(empty));
             if (elen > 0) ipc_send(&link, empty, elen);
             movers_shown = 0;
+        }
+
+        /* camera static detection: if rotation hasn't changed in 250 frames, re-scan */
+        if (cam_ok) {
+            if (fabs(cam_rot.pitch - prev_rot_pitch) < 0.01 &&
+                fabs(cam_rot.yaw - prev_rot_yaw) < 0.01) {
+                cam_static_count++;
+            } else {
+                cam_static_count = 0;
+            }
+            prev_rot_pitch = cam_rot.pitch;
+            prev_rot_yaw = cam_rot.yaw;
+            if (cam_static_count >= 250) {
+                fprintf(stderr, "[cam] rotation static for %d frames, re-scanning\n",
+                        cam_static_count);
+                g_cam_found = false;
+                find_camera();
+                cam_static_count = 0;
+            }
         }
 
         if (frame > 0 && frame % STATS_FRAMES == 0) {
@@ -892,7 +977,7 @@ static void run_loop(void)
                             new_n, g_nents);
                 }
             }
-            if (!g_cam_found) find_camera();
+            find_camera();
             last_disc = now;
         }
 
