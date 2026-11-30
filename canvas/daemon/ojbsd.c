@@ -1115,6 +1115,21 @@ static void run_loop(void)
             movers_shown = 0;
         }
 
+        /* GG mode: print raw values every 30 frames so we see changes fast */
+        if (g_gg_mode && frame % 30 == 0) {
+            fprintf(stderr, "[GG f%d]", frame);
+            for (int gi = 0; gi < g_gg_naddrs; gi++) {
+                float gv;
+                if (mem_read(&g_tgt, g_gg_addrs[gi], &gv, 4))
+                    fprintf(stderr, " addr%d=%.4f", gi, gv);
+                else
+                    fprintf(stderr, " addr%d=FAIL", gi);
+            }
+            if (cam_ok)
+                fprintf(stderr, " -> deg=(%.1f,%.1f)", cam_rot.yaw, cam_rot.pitch);
+            fprintf(stderr, "\n");
+        }
+
         /* camera static detection: if rotation hasn't changed in 250 frames, re-scan */
         if (cam_ok && !g_gg_mode) {
             if (fabs(cam_rot.pitch - prev_rot_pitch) < 0.01 &&
