@@ -81,6 +81,12 @@ static double   g_fov;
 /* camera diff-scan: the found sub-object and offset within it */
 static uint64_t g_cam_obj;      /* base address of the object holding rotation */
 
+/* GG mode: absolute addresses from Game Guardian scan */
+#define GG_MAX_ADDRS 8
+static uint64_t g_gg_addrs[GG_MAX_ADDRS];
+static int      g_gg_naddrs;
+static bool     g_gg_mode;
+
 static ent_t g_ents[MAX_ENTS];
 static int   g_nents;
 
@@ -863,6 +869,48 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov)
     if (fov_f < 30.0f || fov_f > 150.0f) return false;
     *fov = (double)fov_f;
 
+    /* GG mode: read rotation from absolute addresses found by Game Guardian */
+    if (g_gg_mode && g_gg_naddrs >= 1) {
+        float vals[GG_MAX_ADDRS];
+        for (int i = 0; i < g_gg_naddrs; i++) {
+            if (!mem_read(&g_tgt, g_gg_addrs[i], &vals[i], 4)) return false;
+            if (!isfinite(vals[i])) return false;
+        }
+        /* values are in radians — convert to degrees */
+        double deg0 = (double)vals[0] * (180.0 / M_PI);
+        double deg1 = g_gg_naddrs >= 2 ? (double)vals[1] * (180.0 / M_PI) : 0.0;
+
+        /* auto-detect: larger absolute value is likely yaw (-360..360 range),
+           smaller one is likely pitch (-90..90 range) */
+        if (g_gg_naddrs >= 2) {
+            rot->yaw   = deg0;
+            rot->pitch = deg1;
+        } else {
+            rot->yaw   = deg0;
+            rot->pitch = 0.0;
+        }
+        rot->roll = 0.0;
+        g_cam_found = true;
+
+        /* position: entity fallback */
+        int best = -1;
+        for (int i = 0; i < g_nents; i++) {
+            if (g_ents[i].moved && g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
+        }
+        if (best < 0)
+            for (int i = 0; i < g_nents; i++)
+                if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
+        if (best < 0) return false;
+
+        basis3 b = rot_to_basis(*rot);
+        double bk = 300.0, up = 150.0;
+        *pos = vec3_make(
+            g_ents[best].x - b.forward.x * bk + b.up.x * up,
+            g_ents[best].y - b.forward.y * bk + b.up.y * up,
+            g_ents[best].z - b.forward.z * bk + b.up.z * up);
+        return true;
+    }
+
     if (!g_cam_found) return false;
 
     /* rotation first — needed for position fallback */
@@ -1068,7 +1116,7 @@ static void run_loop(void)
         }
 
         /* camera static detection: if rotation hasn't changed in 250 frames, re-scan */
-        if (cam_ok) {
+        if (cam_ok && !g_gg_mode) {
             if (fabs(cam_rot.pitch - prev_rot_pitch) < 0.01 &&
                 fabs(cam_rot.yaw - prev_rot_yaw) < 0.01) {
                 cam_static_count++;
@@ -1103,8 +1151,17 @@ static void run_loop(void)
             fprintf(stderr, "[f%d] ent=%d alive=%d mov=%d drawn=%d cam=%s",
                     frame, g_nents, alive, movers, movers_shown,
                     cam_ok ? "ok" : "NO");
-            if (cam_ok)
+            if (cam_ok) {
                 fprintf(stderr, " rot=(%.1f,%.1f) fov=%.0f", cam_rot.pitch, cam_rot.yaw, fov);
+                if (g_gg_mode) {
+                    fprintf(stderr, " [GG raw:");
+                    for (int gi = 0; gi < g_gg_naddrs; gi++) {
+                        float gv; mem_read(&g_tgt, g_gg_addrs[gi], &gv, 4);
+                        fprintf(stderr, " %.3f", gv);
+                    }
+                    fprintf(stderr, "]");
+                }
+            }
             fprintf(stderr, "\n");
         }
 
@@ -1162,13 +1219,55 @@ static void run_loop(void)
 
 /* ---- entry ---- */
 
-int main(void)
+static void load_gg_addrs(void)
+{
+    const char *path = "/data/local/tmp/ojbs/gg_addrs.txt";
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[64];
+    g_gg_naddrs = 0;
+    while (fgets(line, sizeof(line), f) && g_gg_naddrs < GG_MAX_ADDRS) {
+        uint64_t addr = 0;
+        if (sscanf(line, "0x%llx", (unsigned long long *)&addr) == 1 ||
+            sscanf(line, "%llx", (unsigned long long *)&addr) == 1) {
+            if (addr > 0x1000) {
+                g_gg_addrs[g_gg_naddrs++] = addr;
+            }
+        }
+    }
+    fclose(f);
+    if (g_gg_naddrs > 0) {
+        g_gg_mode = true;
+        fprintf(stderr, "[GG] %d indirizzi caricati da %s:\n", g_gg_naddrs, path);
+        for (int i = 0; i < g_gg_naddrs; i++)
+            fprintf(stderr, "  [%d] 0x%llx\n", i, (unsigned long long)g_gg_addrs[i]);
+    }
+}
+
+int main(int argc, char **argv)
 {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v4 ===\n");
+    /* parse optional GG addresses from command line */
+    for (int i = 1; i < argc && g_gg_naddrs < GG_MAX_ADDRS; i++) {
+        uint64_t addr = 0;
+        if (sscanf(argv[i], "0x%llx", (unsigned long long *)&addr) == 1 ||
+            sscanf(argv[i], "%llx", (unsigned long long *)&addr) == 1) {
+            if (addr > 0x1000) {
+                g_gg_addrs[g_gg_naddrs++] = addr;
+            }
+        }
+    }
+    if (g_gg_naddrs > 0) {
+        g_gg_mode = true;
+        fprintf(stderr, "[GG] %d indirizzi da command line\n", g_gg_naddrs);
+    } else {
+        load_gg_addrs();
+    }
+
+    fprintf(stderr, "=== ojbsd v9 ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -1293,10 +1392,15 @@ int main(void)
             fprintf(stderr, "  movers dopo diff: %d / %d\n", nmov, g_nents);
         }
 
-        find_camera();
+        if (g_gg_mode) {
+            g_cam_found = true;
+            fprintf(stderr, "  [GG] camera da Game Guardian (%d addr, rad->deg)\n", g_gg_naddrs);
+        } else {
+            find_camera();
+        }
 
-        fprintf(stderr, "\n=== LOOP: %d entita | camera %s ===\n",
-                g_nents, g_cam_found ? "OK" : "NO");
+        fprintf(stderr, "\n=== LOOP: %d entita | camera %s%s ===\n",
+                g_nents, g_cam_found ? "OK" : "NO", g_gg_mode ? " [GG]" : "");
         {
             char notif[256];
             snprintf(notif, sizeof(notif),
