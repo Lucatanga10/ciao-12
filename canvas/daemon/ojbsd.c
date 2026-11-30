@@ -565,6 +565,9 @@ static void find_camera(void)
        This is the only reliable way when offsets are unknown. */
     {
         fprintf(stderr, "  [diff-scan] muovi la camera...\n");
+        /* Android notification so user knows to swipe the camera */
+        system("cmd notification post -S bigtext -t 'OJBS' 'Tag' "
+               "'MUOVI LA CAMERA per 3 secondi!' 2>/dev/null");
 
         #define DSCAN_SZ 0x2000
         uint8_t *snap_a = malloc(DSCAN_SZ);
@@ -572,7 +575,7 @@ static void find_camera(void)
         if (snap_a && snap_b) {
             /* scan PCM 0..DSCAN_SZ */
             if (mem_read(&g_tgt, g_pcm, snap_a, DSCAN_SZ)) {
-                usleep(500000);
+                usleep(1500000);
                 if (mem_read(&g_tgt, g_pcm, snap_b, DSCAN_SZ)) {
                     int best_off = -1;
                     bool best_is_float = true;
@@ -1279,6 +1282,8 @@ int main(void)
         /* diff phase: wait 3s, re-read positions, count movers.
            MUOVI LA CAMERA durante questa fase per il diff-scan! */
         fprintf(stderr, "  verifica posizioni (3s) — MUOVI LA CAMERA!\n");
+        system("cmd notification post -S bigtext -t 'OJBS' 'Tag2' "
+               "'MUOVI LA CAMERA adesso!' 2>/dev/null");
         sleep(3);
         {
             int nmov = 0;
@@ -1306,6 +1311,14 @@ int main(void)
 
         fprintf(stderr, "\n=== LOOP: %d entita | camera %s ===\n",
                 g_nents, g_cam_found ? "OK" : "NO");
+        {
+            char notif[256];
+            snprintf(notif, sizeof(notif),
+                     "cmd notification post -S bigtext -t 'OJBS ESP' 'Tag3' "
+                     "'ESP attivo! %d entita, camera %s' 2>/dev/null",
+                     g_nents, g_cam_found ? "OK" : "NON TROVATA");
+            system(notif);
+        }
         run_loop();
 
         fprintf(stderr, "loop terminato\n");
