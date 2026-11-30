@@ -1,9 +1,9 @@
 /*
- * ojbsd v7 — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v8 — real-time ESP daemon for Fortnite Android (build CL-60803671)
  *
- * v7: diff-scan camera finder (reads memory twice, finds values that CHANGE),
- *     multi-FOV scan diagnostic, camera blacklist, preferred position offsets
- *     only, position dedup, self-entity filter.
+ * v8: pointer-chase diff-scan — follows ALL pointers from PCM/PC/LP to
+ *     sub-objects, diff-scans each one for changing rotation values.
+ *     v7 proved rotation is NOT in PC or PCM directly.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -75,8 +75,11 @@ static volatile sig_atomic_t g_run = 1;
 
 static mem_target g_tgt;
 
-static uint64_t g_world, g_pc, g_pcm;
+static uint64_t g_world, g_pc, g_pcm, g_lp;
 static double   g_fov;
+
+/* camera diff-scan: the found sub-object and offset within it */
+static uint64_t g_cam_obj;      /* base address of the object holding rotation */
 
 static ent_t g_ents[MAX_ENTS];
 static int   g_nents;
@@ -200,14 +203,16 @@ static bool walk_chain(void)
 {
     uint64_t lp_data, lp0;
 
-    g_world = g_pc = g_pcm = 0;
+    g_world = g_pc = g_pcm = g_lp = 0;
     g_fov = 0;
+    g_cam_obj = 0;
 
     if (!rptr(g_tgt.module_base + GWORLD_RVA, &g_world)) return false;
     uint64_t gi;
     if (!rptr(g_world + OFF_GI, &gi)) return false;
     if (!rptr(gi + OFF_LP_ARR, &lp_data)) return false;
     if (!rptr(lp_data, &lp0)) return false;
+    g_lp = lp0;
     if (!rptr(lp0 + OFF_PC, &g_pc)) return false;
     if (!rptr(g_pc + OFF_PCM, &g_pcm)) return false;
 
@@ -560,173 +565,147 @@ static void find_camera(void)
 
     g_cam_found = false;
 
-    /* strategy 0: diff-scan — find values that CHANGE in PCM and PC.
-       Read memory, wait, re-read, find changed floats in rotation range.
-       This is the only reliable way when offsets are unknown. */
+    /* strategy 0: pointer-chase diff-scan.
+       The rotation is NOT in PC or PCM directly (v7 proved it).
+       It must be in a sub-object pointed to by PCM — likely UCameraComponent.
+       Read all pointers from PCM, scan each sub-object for changing values. */
     {
-        fprintf(stderr, "  [diff-scan] muovi la camera...\n");
-        /* Android notification so user knows to swipe the camera */
-        system("cmd notification post -S bigtext -t 'OJBS' 'Tag' "
-               "'MUOVI LA CAMERA per 3 secondi!' 2>/dev/null");
+        fprintf(stderr, "  [ptr-chase] scanning sub-objects of PCM, PC, LP...\n");
 
-        #define DSCAN_SZ 0x2000
-        uint8_t *snap_a = malloc(DSCAN_SZ);
-        uint8_t *snap_b = malloc(DSCAN_SZ);
-        if (snap_a && snap_b) {
-            /* scan PCM 0..DSCAN_SZ */
-            if (mem_read(&g_tgt, g_pcm, snap_a, DSCAN_SZ)) {
-                usleep(1500000);
-                if (mem_read(&g_tgt, g_pcm, snap_b, DSCAN_SZ)) {
-                    int best_off = -1;
-                    bool best_is_float = true;
-                    float best_score = 0;
+        /* collect unique pointers from PCM, PC, LP */
+        #define MAX_PTRS 256
+        #define CHASE_SZ 0x400
+        uint64_t ptrs[MAX_PTRS];
+        const char *src_name[MAX_PTRS];
+        int nptrs = 0;
 
-                    /* look for changed float pairs (pitch, yaw) */
-                    for (int off = 0; off + 8 <= DSCAN_SZ; off += 4) {
-                        float fa[2], fb[2];
-                        memcpy(fa, snap_a + off, 8);
-                        memcpy(fb, snap_b + off, 8);
-                        if (!isfinite(fa[0]) || !isfinite(fa[1])) continue;
-                        if (!isfinite(fb[0]) || !isfinite(fb[1])) continue;
-                        float d0 = fabsf(fb[0] - fa[0]);
-                        float d1 = fabsf(fb[1] - fa[1]);
-                        if (d0 < 0.01f && d1 < 0.01f) continue;
-                        if (fabsf(fb[0]) > 90.f || fabsf(fb[1]) > 720.f) continue;
-                        if (fabsf(fa[0]) > 90.f || fabsf(fa[1]) > 720.f) continue;
-                        if (cam_is_blacklisted(off, false)) continue;
-                        float score = d0 + d1;
-                        fprintf(stderr, "    PCM+0x%x: f(%.2f,%.2f)->f(%.2f,%.2f) d=%.2f\n",
-                                off, fa[0], fa[1], fb[0], fb[1], score);
-                        if (score > best_score) {
-                            best_score = score;
-                            best_off = off;
-                            best_is_float = true;
-                        }
-                    }
+        uint64_t bases[] = { g_pcm, g_pc, g_lp };
+        const char *names[] = { "PCM", "PC", "LP" };
+        int sizes[] = { 0x3000, 0x1000, 0x1000 };
 
-                    /* also check doubles */
-                    for (int off = 0; off + 16 <= DSCAN_SZ; off += 8) {
-                        double da[2], db[2];
-                        memcpy(da, snap_a + off, 16);
-                        memcpy(db, snap_b + off, 16);
-                        if (!isfinite(da[0]) || !isfinite(da[1])) continue;
-                        if (!isfinite(db[0]) || !isfinite(db[1])) continue;
-                        double dd0 = fabs(db[0] - da[0]);
-                        double dd1 = fabs(db[1] - da[1]);
-                        if (dd0 < 0.01 && dd1 < 0.01) continue;
-                        if (fabs(db[0]) > 90.0 || fabs(db[1]) > 720.0) continue;
-                        if (fabs(da[0]) > 90.0 || fabs(da[1]) > 720.0) continue;
-                        if (cam_is_blacklisted(off, false)) continue;
-                        float score = (float)(dd0 + dd1);
-                        if (score > best_score) {
-                            fprintf(stderr, "    PCM+0x%x: d(%.2f,%.2f)->d(%.2f,%.2f) d=%.2f\n",
-                                    off, da[0], da[1], db[0], db[1], score);
-                            best_score = score;
-                            best_off = off;
-                            best_is_float = false;
-                        }
-                    }
-
-                    if (best_off >= 0) {
-                        g_cam_found = true;
-                        g_cam_pos_off = -1;
-                        g_cam_rot_off = best_off;
-                        g_cam_rot_in_pc = false;
-                        g_cam_rot_float = best_is_float;
-                        if (best_is_float) {
-                            float r[2]; memcpy(r, snap_b + best_off, 8);
-                            fprintf(stderr, "  camera: PCM+0x%x rot (f)(%.1f,%.1f) [diff-scan]\n",
-                                    best_off, r[0], r[1]);
-                        } else {
-                            double r[2]; memcpy(r, snap_b + best_off, 16);
-                            fprintf(stderr, "  camera: PCM+0x%x rot (d)(%.1f,%.1f) [diff-scan]\n",
-                                    best_off, r[0], r[1]);
-                        }
-                        free(snap_a); free(snap_b);
-                        return;
-                    }
-                    fprintf(stderr, "  [diff-scan] nessun cambio in PCM\n");
-                }
-            }
-
-            /* diff-scan on PC */
-            if (g_pc) {
-                int pc_sz = 0x800;
-                if (mem_read(&g_tgt, g_pc, snap_a, pc_sz)) {
-                    usleep(300000);
-                    if (mem_read(&g_tgt, g_pc, snap_b, pc_sz)) {
-                        int best_off = -1;
-                        bool best_is_float = true;
-                        float best_score = 0;
-
-                        for (int off = 0x100; off + 8 <= pc_sz; off += 4) {
-                            float fa[2], fb[2];
-                            memcpy(fa, snap_a + off, 8);
-                            memcpy(fb, snap_b + off, 8);
-                            if (!isfinite(fa[0]) || !isfinite(fa[1])) continue;
-                            if (!isfinite(fb[0]) || !isfinite(fb[1])) continue;
-                            float d0 = fabsf(fb[0] - fa[0]);
-                            float d1 = fabsf(fb[1] - fa[1]);
-                            if (d0 < 0.01f && d1 < 0.01f) continue;
-                            if (fabsf(fb[0]) > 90.f || fabsf(fb[1]) > 720.f) continue;
-                            if (fabsf(fa[0]) > 90.f || fabsf(fa[1]) > 720.f) continue;
-                            if (cam_is_blacklisted(off, true)) continue;
-                            float score = d0 + d1;
-                            fprintf(stderr, "    PC+0x%x: f(%.2f,%.2f)->f(%.2f,%.2f) d=%.2f\n",
-                                    off, fa[0], fa[1], fb[0], fb[1], score);
-                            if (score > best_score) {
-                                best_score = score;
-                                best_off = off;
-                                best_is_float = true;
-                            }
-                        }
-
-                        for (int off = 0x100; off + 16 <= pc_sz; off += 8) {
-                            double da[2], db[2];
-                            memcpy(da, snap_a + off, 16);
-                            memcpy(db, snap_b + off, 16);
-                            if (!isfinite(da[0]) || !isfinite(da[1])) continue;
-                            if (!isfinite(db[0]) || !isfinite(db[1])) continue;
-                            double dd0 = fabs(db[0] - da[0]);
-                            double dd1 = fabs(db[1] - da[1]);
-                            if (dd0 < 0.01 && dd1 < 0.01) continue;
-                            if (fabs(db[0]) > 90.0 || fabs(db[1]) > 720.0) continue;
-                            if (fabs(da[0]) > 90.0 || fabs(da[1]) > 720.0) continue;
-                            if (cam_is_blacklisted(off, true)) continue;
-                            float score = (float)(dd0 + dd1);
-                            if (score > best_score) {
-                                fprintf(stderr, "    PC+0x%x: d(%.2f,%.2f)->d(%.2f,%.2f) d=%.2f\n",
-                                        off, da[0], da[1], db[0], db[1], score);
-                                best_score = score;
-                                best_off = off;
-                                best_is_float = false;
-                            }
-                        }
-
-                        if (best_off >= 0) {
-                            g_cam_found = true;
-                            g_cam_pos_off = -1;
-                            g_cam_rot_off = best_off;
-                            g_cam_rot_in_pc = true;
-                            g_cam_rot_float = best_is_float;
-                            if (best_is_float) {
-                                float r[2]; memcpy(r, snap_b + best_off, 8);
-                                fprintf(stderr, "  camera: PC+0x%x rot (f)(%.1f,%.1f) [diff-scan]\n",
-                                        best_off, r[0], r[1]);
-                            } else {
-                                double r[2]; memcpy(r, snap_b + best_off, 16);
-                                fprintf(stderr, "  camera: PC+0x%x rot (d)(%.1f,%.1f) [diff-scan]\n",
-                                        best_off, r[0], r[1]);
-                            }
-                            free(snap_a); free(snap_b);
-                            return;
-                        }
-                        fprintf(stderr, "  [diff-scan] nessun cambio in PC\n");
-                    }
-                }
+        for (int bi = 0; bi < 3; bi++) {
+            if (!bases[bi]) continue;
+            uint8_t buf[0x3000];
+            int sz = sizes[bi];
+            if (!mem_read(&g_tgt, bases[bi], buf, sz)) continue;
+            for (int off = 0; off + 8 <= sz && nptrs < MAX_PTRS; off += 8) {
+                uint64_t p;
+                memcpy(&p, buf + off, 8);
+                if (!ptr_ok(p) || p == bases[bi]) continue;
+                /* skip if it's one of our known bases */
+                if (p == g_pcm || p == g_pc || p == g_lp || p == g_world) continue;
+                /* dedup */
+                bool dup = false;
+                for (int j = 0; j < nptrs; j++)
+                    if (ptrs[j] == p) { dup = true; break; }
+                if (dup) continue;
+                ptrs[nptrs] = p;
+                src_name[nptrs] = names[bi];
+                nptrs++;
             }
         }
-        free(snap_a); free(snap_b);
+        fprintf(stderr, "  [ptr-chase] %d unique sub-objects found\n", nptrs);
+
+        /* snapshot A: read CHASE_SZ bytes of each sub-object */
+        uint8_t (*snap_a)[CHASE_SZ] = malloc(nptrs * CHASE_SZ);
+        uint8_t (*snap_b)[CHASE_SZ] = malloc(nptrs * CHASE_SZ);
+        bool *readable = malloc(nptrs);
+
+        if (snap_a && snap_b && readable) {
+            for (int i = 0; i < nptrs; i++)
+                readable[i] = mem_read(&g_tgt, ptrs[i], snap_a[i], CHASE_SZ);
+
+            int readable_cnt = 0;
+            for (int i = 0; i < nptrs; i++) if (readable[i]) readable_cnt++;
+            fprintf(stderr, "  [ptr-chase] %d readable, waiting 1.5s...\n", readable_cnt);
+            usleep(1500000);
+
+            /* snapshot B */
+            for (int i = 0; i < nptrs; i++) {
+                if (!readable[i]) continue;
+                readable[i] = mem_read(&g_tgt, ptrs[i], snap_b[i], CHASE_SZ);
+            }
+
+            /* find changed rotation-like floats in sub-objects */
+            int best_ptr_idx = -1;
+            int best_off = -1;
+            bool best_is_float = true;
+            float best_score = 0;
+
+            for (int i = 0; i < nptrs; i++) {
+                if (!readable[i]) continue;
+
+                for (int off = 0; off + 8 <= CHASE_SZ; off += 4) {
+                    float fa[2], fb[2];
+                    memcpy(fa, snap_a[i] + off, 8);
+                    memcpy(fb, snap_b[i] + off, 8);
+                    if (!isfinite(fa[0]) || !isfinite(fa[1])) continue;
+                    if (!isfinite(fb[0]) || !isfinite(fb[1])) continue;
+                    float d0 = fabsf(fb[0] - fa[0]);
+                    float d1 = fabsf(fb[1] - fa[1]);
+                    if (d0 < 0.01f && d1 < 0.01f) continue;
+                    if (fabsf(fb[0]) > 90.f || fabsf(fb[1]) > 720.f) continue;
+                    if (fabsf(fa[0]) > 90.f || fabsf(fa[1]) > 720.f) continue;
+                    float score = d0 + d1;
+                    if (score > best_score) {
+                        fprintf(stderr, "    [%s->0x%lx]+0x%x: f(%.2f,%.2f)->(%.2f,%.2f) d=%.1f\n",
+                                src_name[i], (unsigned long)ptrs[i], off,
+                                fa[0], fa[1], fb[0], fb[1], score);
+                        best_score = score;
+                        best_ptr_idx = i;
+                        best_off = off;
+                        best_is_float = true;
+                    }
+                }
+
+                for (int off = 0; off + 16 <= CHASE_SZ; off += 8) {
+                    double da[2], db[2];
+                    memcpy(da, snap_a[i] + off, 16);
+                    memcpy(db, snap_b[i] + off, 16);
+                    if (!isfinite(da[0]) || !isfinite(da[1])) continue;
+                    if (!isfinite(db[0]) || !isfinite(db[1])) continue;
+                    double dd0 = fabs(db[0] - da[0]);
+                    double dd1 = fabs(db[1] - da[1]);
+                    if (dd0 < 0.01 && dd1 < 0.01) continue;
+                    if (fabs(db[0]) > 90.0 || fabs(db[1]) > 720.0) continue;
+                    if (fabs(da[0]) > 90.0 || fabs(da[1]) > 720.0) continue;
+                    float score = (float)(dd0 + dd1);
+                    if (score > best_score) {
+                        fprintf(stderr, "    [%s->0x%lx]+0x%x: d(%.2f,%.2f)->(%.2f,%.2f) d=%.1f\n",
+                                src_name[i], (unsigned long)ptrs[i], off,
+                                da[0], da[1], db[0], db[1], score);
+                        best_score = score;
+                        best_ptr_idx = i;
+                        best_off = off;
+                        best_is_float = false;
+                    }
+                }
+            }
+
+            if (best_ptr_idx >= 0) {
+                g_cam_found = true;
+                g_cam_obj = ptrs[best_ptr_idx];
+                g_cam_pos_off = -1;
+                g_cam_rot_off = best_off;
+                g_cam_rot_in_pc = false;
+                g_cam_rot_float = best_is_float;
+                if (best_is_float) {
+                    float r[2]; memcpy(r, snap_b[best_ptr_idx] + best_off, 8);
+                    fprintf(stderr, "  camera: [%s->0x%lx]+0x%x rot (f)(%.1f,%.1f) [ptr-chase]\n",
+                            src_name[best_ptr_idx], (unsigned long)g_cam_obj,
+                            best_off, r[0], r[1]);
+                } else {
+                    double r[2]; memcpy(r, snap_b[best_ptr_idx] + best_off, 16);
+                    fprintf(stderr, "  camera: [%s->0x%lx]+0x%x rot (d)(%.1f,%.1f) [ptr-chase]\n",
+                            src_name[best_ptr_idx], (unsigned long)g_cam_obj,
+                            best_off, r[0], r[1]);
+                }
+                free(snap_a); free(snap_b); free(readable);
+                return;
+            }
+            fprintf(stderr, "  [ptr-chase] nessun cambio in %d sub-objects\n", readable_cnt);
+        }
+        free(snap_a); free(snap_b); free(readable);
     }
 
     /* strategy 1: pos+rot adjacent near FOV */
@@ -887,7 +866,8 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov)
     if (!g_cam_found) return false;
 
     /* rotation first — needed for position fallback */
-    uint64_t rot_base = g_cam_rot_in_pc ? g_pc : g_pcm;
+    uint64_t rot_base = g_cam_obj ? g_cam_obj
+                      : g_cam_rot_in_pc ? g_pc : g_pcm;
     if (g_cam_rot_float) {
         float r[3];
         if (!mem_read(&g_tgt, rot_base + g_cam_rot_off, r, 12)) return false;
@@ -1098,10 +1078,16 @@ static void run_loop(void)
             prev_rot_pitch = cam_rot.pitch;
             prev_rot_yaw = cam_rot.yaw;
             if (cam_static_count >= 250) {
-                fprintf(stderr, "[cam] rotation static for %d frames, blacklisting %s+0x%x, re-scanning\n",
-                        cam_static_count,
-                        g_cam_rot_in_pc ? "PC" : "PCM", g_cam_rot_off);
+                if (g_cam_obj) {
+                    fprintf(stderr, "[cam] rotation static for %d frames at sub-obj 0x%lx+0x%x, re-scanning\n",
+                            cam_static_count, (unsigned long)g_cam_obj, g_cam_rot_off);
+                } else {
+                    fprintf(stderr, "[cam] rotation static for %d frames, blacklisting %s+0x%x, re-scanning\n",
+                            cam_static_count,
+                            g_cam_rot_in_pc ? "PC" : "PCM", g_cam_rot_off);
+                }
                 cam_blacklist_add(g_cam_rot_off, g_cam_rot_in_pc);
+                g_cam_obj = 0;
                 g_cam_found = false;
                 find_camera();
                 cam_static_count = 0;
