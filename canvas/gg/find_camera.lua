@@ -1,101 +1,83 @@
--- find_camera.lua v2 — ZERO tap, solo toast in basso
--- Lancia lo script e segui le scritte. Non devi toccare niente.
+-- find_camera.lua v3 — ZERO tap, toast, API corretta
 -- Risultato: /sdcard/gg_camera.txt
 
 local out = "/sdcard/gg_camera.txt"
-local T_MOVE = 3000   -- 3 sec per muovere
-local T_STILL = 2000  -- 2 sec fermo
 
 local function say(msg, ms)
   gg.toast(">>> " .. msg .. " <<<")
-  gg.sleep(ms or T_MOVE)
+  gg.sleep(ms or 3000)
 end
 
--- seleziona regioni di memoria
 gg.setRanges(gg.REGION_C_ALLOC | gg.REGION_ANONYMOUS | gg.REGION_OTHER)
 
 -------------------------------------------------------------------
--- FLOAT SCAN
+-- FLOAT
 -------------------------------------------------------------------
-say("GUARDA DRITTO DAVANTI A TE - FERMO", 4000)
+say("GUARDA DRITTO - FERMO!", 4000)
 
 gg.clearResults()
 gg.searchFuzzy("0", gg.TYPE_FLOAT)
 local n = gg.getResultsCount()
-say("OK preso! " .. n .. " valori. GIRA A DESTRA!", T_MOVE)
 
--- gira destra -> changed
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_NOT_EQUAL)
+say(n .. " valori. GIRA A DESTRA!")
+gg.searchFuzzy("3", gg.TYPE_FLOAT)  -- 3 = changed
 n = gg.getResultsCount()
-say(n .. " cambiati. FERMO!", T_STILL)
 
--- fermo -> unchanged
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_EQUAL)
+say(n .. " cambiati. FERMO!")
+gg.searchFuzzy("4", gg.TYPE_FLOAT)  -- 4 = unchanged
 n = gg.getResultsCount()
-say(n .. " rimasti. GIRA A SINISTRA!", T_MOVE)
 
--- gira sinistra -> changed
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_NOT_EQUAL)
+say(n .. " rimasti. GIRA A SINISTRA!")
+gg.searchFuzzy("3", gg.TYPE_FLOAT)
 n = gg.getResultsCount()
-say(n .. " cambiati. FERMO!", T_STILL)
 
--- fermo -> unchanged
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_EQUAL)
+say(n .. " cambiati. FERMO!")
+gg.searchFuzzy("4", gg.TYPE_FLOAT)
 n = gg.getResultsCount()
-say(n .. " rimasti. GUARDATI DIETRO!", T_MOVE)
 
--- dietro -> changed
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_NOT_EQUAL)
+say(n .. " rimasti. GUARDATI DIETRO!")
+gg.searchFuzzy("3", gg.TYPE_FLOAT)
 n = gg.getResultsCount()
-say(n .. " cambiati. FERMO!", T_STILL)
 
--- fermo -> unchanged
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_EQUAL)
+say(n .. " cambiati. FERMO!")
+gg.searchFuzzy("4", gg.TYPE_FLOAT)
 n = gg.getResultsCount()
-say(n .. " rimasti. GUARDA IN ALTO!", T_MOVE)
 
--- alto -> changed
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_NOT_EQUAL)
+say(n .. " rimasti. GUARDA IN ALTO!")
+gg.searchFuzzy("3", gg.TYPE_FLOAT)
 n = gg.getResultsCount()
-say(n .. " cambiati. FERMO!", T_STILL)
 
--- fermo -> unchanged
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_EQUAL)
+say(n .. " cambiati. FERMO!")
+gg.searchFuzzy("4", gg.TYPE_FLOAT)
 n = gg.getResultsCount()
-say(n .. " rimasti. GUARDA IN BASSO!", T_MOVE)
 
--- basso -> changed
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_NOT_EQUAL)
+say(n .. " rimasti. GUARDA IN BASSO!")
+gg.searchFuzzy("3", gg.TYPE_FLOAT)
 n = gg.getResultsCount()
-say(n .. " cambiati. FERMO!", T_STILL)
 
--- fermo -> unchanged
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_EQUAL)
+say(n .. " cambiati. FERMO!")
+gg.searchFuzzy("4", gg.TYPE_FLOAT)
 n = gg.getResultsCount()
+
 say(n .. " rimasti. GIRO 360 SENZA FERMARTI!", 4000)
-
--- 360 -> changed
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_NOT_EQUAL)
+gg.searchFuzzy("3", gg.TYPE_FLOAT)
 n = gg.getResultsCount()
-say(n .. " cambiati. FERMO!", T_STILL)
 
--- fermo finale -> unchanged
-gg.refineNumber(nil, gg.TYPE_FLOAT, false, gg.SIGN_FUZZY_EQUAL)
+say(n .. " cambiati. FERMO!")
+gg.searchFuzzy("4", gg.TYPE_FLOAT)
 local nf = gg.getResultsCount()
 
--- salva float
+-- salva
 local f = io.open(out, "w")
-f:write("=== GG Camera Scan v2 ===\n")
+f:write("=== GG Camera Scan v3 ===\n")
 f:write("data: " .. os.date() .. "\n")
 f:write("float finali: " .. nf .. "\n\n")
 
-local maxd = 500
-local cnt = math.min(nf, maxd)
+local cnt = math.min(nf, 500)
 if cnt > 0 then
   local res = gg.getResults(cnt)
   for i, r in ipairs(res) do
     f:write(string.format("#%d  addr=0x%X  val=%.6f\n", i, r.address, r.value))
-    -- contesto: 6 float prima e dopo
     local nb = {}
     for off = -24, 24, 4 do
       nb[#nb + 1] = {address = r.address + off, flags = gg.TYPE_FLOAT}
@@ -113,32 +95,32 @@ if cnt > 0 then
   end
 end
 
-say("Float salvati! Ora DOUBLE scan...", 1000)
+-------------------------------------------------------------------
+-- DOUBLE
+-------------------------------------------------------------------
+say("Ora DOUBLE. GUARDA DRITTO - FERMO!", 4000)
 
--------------------------------------------------------------------
--- DOUBLE SCAN (piu veloce, 3 round)
--------------------------------------------------------------------
 gg.clearResults()
 gg.searchFuzzy("0", gg.TYPE_DOUBLE)
 local nd0 = gg.getResultsCount()
-say(nd0 .. " double. GIRA LA VISUALE!", T_MOVE)
 
-gg.refineNumber(nil, gg.TYPE_DOUBLE, false, gg.SIGN_FUZZY_NOT_EQUAL)
-say("FERMO!", T_STILL)
+say(nd0 .. " double. GIRA LA VISUALE!")
+gg.searchFuzzy("3", gg.TYPE_DOUBLE)
 
-gg.refineNumber(nil, gg.TYPE_DOUBLE, false, gg.SIGN_FUZZY_EQUAL)
-say("GIRA DI NUOVO!", T_MOVE)
+say("FERMO!")
+gg.searchFuzzy("4", gg.TYPE_DOUBLE)
 
-gg.refineNumber(nil, gg.TYPE_DOUBLE, false, gg.SIGN_FUZZY_NOT_EQUAL)
-say("FERMO!", T_STILL)
+say("GIRA DI NUOVO!")
+gg.searchFuzzy("3", gg.TYPE_DOUBLE)
 
-gg.refineNumber(nil, gg.TYPE_DOUBLE, false, gg.SIGN_FUZZY_EQUAL)
-say("GUARDA IN ALTO!", T_MOVE)
+say("FERMO!")
+gg.searchFuzzy("4", gg.TYPE_DOUBLE)
 
-gg.refineNumber(nil, gg.TYPE_DOUBLE, false, gg.SIGN_FUZZY_NOT_EQUAL)
-say("FERMO!", T_STILL)
+say("GUARDA IN ALTO!")
+gg.searchFuzzy("3", gg.TYPE_DOUBLE)
 
-gg.refineNumber(nil, gg.TYPE_DOUBLE, false, gg.SIGN_FUZZY_EQUAL)
+say("FERMO!")
+gg.searchFuzzy("4", gg.TYPE_DOUBLE)
 local nd = gg.getResultsCount()
 
 f:write("\n=== DOUBLE RISULTATI: " .. nd .. " ===\n\n")
@@ -153,5 +135,4 @@ end
 f:write("\n=== FINE ===\n")
 f:close()
 
-say("FATTO! File salvato: /sdcard/gg_camera.txt", 5000)
-gg.toast("Manda il file gg_camera.txt!")
+say("FATTO! Manda /sdcard/gg_camera.txt", 5000)
