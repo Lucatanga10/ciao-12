@@ -1,9 +1,9 @@
 /*
- * ojbsd v6 — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v7 — real-time ESP daemon for Fortnite Android (build CL-60803671)
  *
- * v6: relaxed rotation validation (yaw ±720), PCM hex dump diagnostic,
- *     camera blacklist (skip static offsets on re-scan), preferred offsets only
- *     (no fallback scan), position dedup, self-entity filter.
+ * v7: diff-scan camera finder (reads memory twice, finds values that CHANGE),
+ *     multi-FOV scan diagnostic, camera blacklist, preferred position offsets
+ *     only, position dedup, self-entity filter.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -560,41 +560,170 @@ static void find_camera(void)
 
     g_cam_found = false;
 
-    /* diagnostic: dump PCM bytes near FOV */
+    /* strategy 0: diff-scan — find values that CHANGE in PCM and PC.
+       Read memory, wait, re-read, find changed floats in rotation range.
+       This is the only reliable way when offsets are unknown. */
     {
-        int start = (int)OFF_FOV - 64;
-        if (start < 0) start = 0;
-        uint8_t dump[80];
-        int dlen = 80;
-        if (mem_read(&g_tgt, g_pcm + start, dump, dlen)) {
-            fprintf(stderr, "  [pcm_dump] PCM+0x%x..+0x%x:\n", start, start + dlen);
-            for (int row = 0; row < dlen; row += 16) {
-                fprintf(stderr, "    +0x%04x:", start + row);
-                for (int b = 0; b < 16 && row + b < dlen; b++)
-                    fprintf(stderr, " %02x", dump[row + b]);
-                fprintf(stderr, "\n");
+        fprintf(stderr, "  [diff-scan] muovi la camera...\n");
+
+        #define DSCAN_SZ 0x2000
+        uint8_t *snap_a = malloc(DSCAN_SZ);
+        uint8_t *snap_b = malloc(DSCAN_SZ);
+        if (snap_a && snap_b) {
+            /* scan PCM 0..DSCAN_SZ */
+            if (mem_read(&g_tgt, g_pcm, snap_a, DSCAN_SZ)) {
+                usleep(500000);
+                if (mem_read(&g_tgt, g_pcm, snap_b, DSCAN_SZ)) {
+                    int best_off = -1;
+                    bool best_is_float = true;
+                    float best_score = 0;
+
+                    /* look for changed float pairs (pitch, yaw) */
+                    for (int off = 0; off + 8 <= DSCAN_SZ; off += 4) {
+                        float fa[2], fb[2];
+                        memcpy(fa, snap_a + off, 8);
+                        memcpy(fb, snap_b + off, 8);
+                        if (!isfinite(fa[0]) || !isfinite(fa[1])) continue;
+                        if (!isfinite(fb[0]) || !isfinite(fb[1])) continue;
+                        float d0 = fabsf(fb[0] - fa[0]);
+                        float d1 = fabsf(fb[1] - fa[1]);
+                        if (d0 < 0.01f && d1 < 0.01f) continue;
+                        if (fabsf(fb[0]) > 90.f || fabsf(fb[1]) > 720.f) continue;
+                        if (fabsf(fa[0]) > 90.f || fabsf(fa[1]) > 720.f) continue;
+                        if (cam_is_blacklisted(off, false)) continue;
+                        float score = d0 + d1;
+                        fprintf(stderr, "    PCM+0x%x: f(%.2f,%.2f)->f(%.2f,%.2f) d=%.2f\n",
+                                off, fa[0], fa[1], fb[0], fb[1], score);
+                        if (score > best_score) {
+                            best_score = score;
+                            best_off = off;
+                            best_is_float = true;
+                        }
+                    }
+
+                    /* also check doubles */
+                    for (int off = 0; off + 16 <= DSCAN_SZ; off += 8) {
+                        double da[2], db[2];
+                        memcpy(da, snap_a + off, 16);
+                        memcpy(db, snap_b + off, 16);
+                        if (!isfinite(da[0]) || !isfinite(da[1])) continue;
+                        if (!isfinite(db[0]) || !isfinite(db[1])) continue;
+                        double dd0 = fabs(db[0] - da[0]);
+                        double dd1 = fabs(db[1] - da[1]);
+                        if (dd0 < 0.01 && dd1 < 0.01) continue;
+                        if (fabs(db[0]) > 90.0 || fabs(db[1]) > 720.0) continue;
+                        if (fabs(da[0]) > 90.0 || fabs(da[1]) > 720.0) continue;
+                        if (cam_is_blacklisted(off, false)) continue;
+                        float score = (float)(dd0 + dd1);
+                        if (score > best_score) {
+                            fprintf(stderr, "    PCM+0x%x: d(%.2f,%.2f)->d(%.2f,%.2f) d=%.2f\n",
+                                    off, da[0], da[1], db[0], db[1], score);
+                            best_score = score;
+                            best_off = off;
+                            best_is_float = false;
+                        }
+                    }
+
+                    if (best_off >= 0) {
+                        g_cam_found = true;
+                        g_cam_pos_off = -1;
+                        g_cam_rot_off = best_off;
+                        g_cam_rot_in_pc = false;
+                        g_cam_rot_float = best_is_float;
+                        if (best_is_float) {
+                            float r[2]; memcpy(r, snap_b + best_off, 8);
+                            fprintf(stderr, "  camera: PCM+0x%x rot (f)(%.1f,%.1f) [diff-scan]\n",
+                                    best_off, r[0], r[1]);
+                        } else {
+                            double r[2]; memcpy(r, snap_b + best_off, 16);
+                            fprintf(stderr, "  camera: PCM+0x%x rot (d)(%.1f,%.1f) [diff-scan]\n",
+                                    best_off, r[0], r[1]);
+                        }
+                        free(snap_a); free(snap_b);
+                        return;
+                    }
+                    fprintf(stderr, "  [diff-scan] nessun cambio in PCM\n");
+                }
             }
-            /* interpret as floats near FOV */
-            for (int fi = 0; fi + 12 <= dlen; fi += 4) {
-                float fv[3];
-                memcpy(fv, dump + fi, 12);
-                if (isfinite(fv[0]) && isfinite(fv[1]) && isfinite(fv[2]) &&
-                    fabsf(fv[0]) <= 720.f && fabsf(fv[1]) <= 720.f && fabsf(fv[2]) <= 720.f &&
-                    (fabsf(fv[0]) > 0.01f || fabsf(fv[1]) > 0.01f))
-                    fprintf(stderr, "    +0x%04x as f3: (%.2f, %.2f, %.2f)\n",
-                            start + fi, fv[0], fv[1], fv[2]);
-            }
-            /* interpret as doubles near FOV */
-            for (int di = 0; di + 24 <= dlen; di += 8) {
-                double dv[3];
-                memcpy(dv, dump + di, 24);
-                if (isfinite(dv[0]) && isfinite(dv[1]) && isfinite(dv[2]) &&
-                    fabs(dv[0]) <= 720.0 && fabs(dv[1]) <= 720.0 && fabs(dv[2]) <= 720.0 &&
-                    (fabs(dv[0]) > 0.01 || fabs(dv[1]) > 0.01))
-                    fprintf(stderr, "    +0x%04x as d3: (%.2f, %.2f, %.2f)\n",
-                            start + di, dv[0], dv[1], dv[2]);
+
+            /* diff-scan on PC */
+            if (g_pc) {
+                int pc_sz = 0x800;
+                if (mem_read(&g_tgt, g_pc, snap_a, pc_sz)) {
+                    usleep(300000);
+                    if (mem_read(&g_tgt, g_pc, snap_b, pc_sz)) {
+                        int best_off = -1;
+                        bool best_is_float = true;
+                        float best_score = 0;
+
+                        for (int off = 0x100; off + 8 <= pc_sz; off += 4) {
+                            float fa[2], fb[2];
+                            memcpy(fa, snap_a + off, 8);
+                            memcpy(fb, snap_b + off, 8);
+                            if (!isfinite(fa[0]) || !isfinite(fa[1])) continue;
+                            if (!isfinite(fb[0]) || !isfinite(fb[1])) continue;
+                            float d0 = fabsf(fb[0] - fa[0]);
+                            float d1 = fabsf(fb[1] - fa[1]);
+                            if (d0 < 0.01f && d1 < 0.01f) continue;
+                            if (fabsf(fb[0]) > 90.f || fabsf(fb[1]) > 720.f) continue;
+                            if (fabsf(fa[0]) > 90.f || fabsf(fa[1]) > 720.f) continue;
+                            if (cam_is_blacklisted(off, true)) continue;
+                            float score = d0 + d1;
+                            fprintf(stderr, "    PC+0x%x: f(%.2f,%.2f)->f(%.2f,%.2f) d=%.2f\n",
+                                    off, fa[0], fa[1], fb[0], fb[1], score);
+                            if (score > best_score) {
+                                best_score = score;
+                                best_off = off;
+                                best_is_float = true;
+                            }
+                        }
+
+                        for (int off = 0x100; off + 16 <= pc_sz; off += 8) {
+                            double da[2], db[2];
+                            memcpy(da, snap_a + off, 16);
+                            memcpy(db, snap_b + off, 16);
+                            if (!isfinite(da[0]) || !isfinite(da[1])) continue;
+                            if (!isfinite(db[0]) || !isfinite(db[1])) continue;
+                            double dd0 = fabs(db[0] - da[0]);
+                            double dd1 = fabs(db[1] - da[1]);
+                            if (dd0 < 0.01 && dd1 < 0.01) continue;
+                            if (fabs(db[0]) > 90.0 || fabs(db[1]) > 720.0) continue;
+                            if (fabs(da[0]) > 90.0 || fabs(da[1]) > 720.0) continue;
+                            if (cam_is_blacklisted(off, true)) continue;
+                            float score = (float)(dd0 + dd1);
+                            if (score > best_score) {
+                                fprintf(stderr, "    PC+0x%x: d(%.2f,%.2f)->d(%.2f,%.2f) d=%.2f\n",
+                                        off, da[0], da[1], db[0], db[1], score);
+                                best_score = score;
+                                best_off = off;
+                                best_is_float = false;
+                            }
+                        }
+
+                        if (best_off >= 0) {
+                            g_cam_found = true;
+                            g_cam_pos_off = -1;
+                            g_cam_rot_off = best_off;
+                            g_cam_rot_in_pc = true;
+                            g_cam_rot_float = best_is_float;
+                            if (best_is_float) {
+                                float r[2]; memcpy(r, snap_b + best_off, 8);
+                                fprintf(stderr, "  camera: PC+0x%x rot (f)(%.1f,%.1f) [diff-scan]\n",
+                                        best_off, r[0], r[1]);
+                            } else {
+                                double r[2]; memcpy(r, snap_b + best_off, 16);
+                                fprintf(stderr, "  camera: PC+0x%x rot (d)(%.1f,%.1f) [diff-scan]\n",
+                                        best_off, r[0], r[1]);
+                            }
+                            free(snap_a); free(snap_b);
+                            return;
+                        }
+                        fprintf(stderr, "  [diff-scan] nessun cambio in PC\n");
+                    }
+                }
             }
         }
+        free(snap_a); free(snap_b);
     }
 
     /* strategy 1: pos+rot adjacent near FOV */
@@ -1116,8 +1245,40 @@ int main(void)
             continue;
         }
 
-        /* diff phase: wait 3s, re-read positions, count movers */
-        fprintf(stderr, "  verifica posizioni (3s)...\n");
+        /* scan PCM for ALL FOV-matching floats (find the real CameraCachePrivate) */
+        {
+            uint8_t pcm_big[0x2000];
+            if (mem_read(&g_tgt, g_pcm, pcm_big, sizeof(pcm_big))) {
+                fprintf(stderr, "  [fov-scan] cercando tutti FOV=%.1f in PCM:\n", g_fov);
+                for (int fo = 0; fo + 4 <= 0x2000; fo += 4) {
+                    float fv;
+                    memcpy(&fv, pcm_big + fo, 4);
+                    if (fabsf(fv - (float)g_fov) < 0.5f) {
+                        fprintf(stderr, "    PCM+0x%x = %.2f", fo, fv);
+                        /* check what's before it as float rotation */
+                        if (fo >= 12) {
+                            float rf[3];
+                            memcpy(rf, pcm_big + fo - 12, 12);
+                            if (isfinite(rf[0]) && isfinite(rf[1]) && isfinite(rf[2]) &&
+                                fabsf(rf[0]) <= 90.f && fabsf(rf[1]) <= 720.f)
+                                fprintf(stderr, "  pre12f=(%.1f,%.1f,%.1f)", rf[0], rf[1], rf[2]);
+                        }
+                        if (fo >= 24) {
+                            double rd[3];
+                            memcpy(rd, pcm_big + fo - 24, 24);
+                            if (isfinite(rd[0]) && isfinite(rd[1]) && isfinite(rd[2]) &&
+                                fabs(rd[0]) <= 90.0 && fabs(rd[1]) <= 720.0)
+                                fprintf(stderr, "  pre24d=(%.1f,%.1f,%.1f)", rd[0], rd[1], rd[2]);
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+            }
+        }
+
+        /* diff phase: wait 3s, re-read positions, count movers.
+           MUOVI LA CAMERA durante questa fase per il diff-scan! */
+        fprintf(stderr, "  verifica posizioni (3s) — MUOVI LA CAMERA!\n");
         sleep(3);
         {
             int nmov = 0;
