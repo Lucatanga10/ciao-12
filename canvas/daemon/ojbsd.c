@@ -1,13 +1,15 @@
 /*
- * ojbsd v10 — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v11 — real-time ESP daemon for Fortnite Android (build CL-60803671)
  *
- * v10: targeted camera probe based on UE5 FMinimalViewInfo struct layout
- *      from online offset dumps + byte-level diff of PCM/PC.
- *      v8/v9 ptr-chase scanned sub-objects but never diffed PCM's own bytes.
+ * v11: camera rotation from touch input (/dev/input/eventN).
+ *      Memory-based camera probe removed — PCM/PC have zero changing bytes
+ *      on this build. Touch thread tracks right-side finger movement and
+ *      integrates yaw/pitch. Position from entity fallback.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
- *     ojbsd.c memread.c vecmath.c protocol.c ipc.c -lm -o build/ojbsd
+ *     ojbsd.c memread.c vecmath.c protocol.c ipc.c touch.c \
+ *     -lm -lpthread -o build/ojbsd
  */
 
 #define _GNU_SOURCE
@@ -15,6 +17,7 @@
 #include "vecmath.h"
 #include "protocol.h"
 #include "ipc.h"
+#include "touch.h"
 
 #include <dirent.h>
 #include <math.h>
@@ -83,11 +86,7 @@ static double   g_fov;
 static ent_t g_ents[MAX_ENTS];
 static int   g_nents;
 
-static bool g_cam_found;
-static int  g_cam_pos_off;    /* offset in PCM, or -1 for entity fallback */
-static int  g_cam_rot_off;    /* offset in PC or PCM */
-static bool g_cam_rot_in_pc;  /* true = rotation is in PC, false = PCM */
-static bool g_cam_rot_float;  /* true = float[3], false = double[3] */
+static bool g_touch_ok;
 
 /* ---- signal ---- */
 
@@ -492,245 +491,7 @@ static int follow_cells(tarr_t *pl_arr, uint64_t dom_vt)
     return cells;
 }
 
-/* ---- camera probe: byte-level diff + targeted offsets ---- */
-
-/*
- * UE5 FMinimalViewInfo struct layout (from official docs + community dump):
- *   Location:   +0x00  (3 doubles = 24 bytes)
- *   Rotation:   +0x18  (3 doubles = 24 bytes, order: pitch/yaw/roll)
- *   FOV:        +0x30  (float, 4 bytes)
- *   DesiredFOV: +0x34  (float)
- *   OrthoWidth: +0x40  (float)
- *   struct size: ~0x908
- *
- * FCameraCacheEntry:
- *   TimeStamp:  +0x00  (float, 4 bytes)
- *   <pad to 8>
- *   POV:        +0x08  (FMinimalViewInfo)
- *
- * CameraCachePrivate offset in APlayerCameraManager:
- *   Build 43.10: 0x15A0 (from online dump)
- *   Build 41.20: 0x1590
- *   This build (43.11): unknown — we probe.
- */
-
-#define PROBE_SZ  0x4000
-#define PROBE_PC_SZ 0x2000
-
-static void probe_camera(void)
-{
-    fprintf(stderr, "\n  === CAMERA PROBE v10 ===\n");
-
-    /* first: read 8 bytes at our FOV offset to see if it's really float or double */
-    {
-        uint8_t raw[8];
-        if (mem_read(&g_tgt, g_pcm + OFF_FOV, raw, 8)) {
-            float fv; double dv;
-            memcpy(&fv, raw, 4);
-            memcpy(&dv, raw, 8);
-            fprintf(stderr, "  PCM+0x%x: float=%.4f double=%.6f\n", OFF_FOV, fv, dv);
-        }
-    }
-
-    /* check for FOV at other candidate offsets (would confirm CCP position) */
-    {
-        int fov_cands[] = {0x15D0, 0x15D4, 0x15D8, 0x15DC, 0x15E0, 0x15E4,
-                           0x15E8, 0x15EC, 0x15F0, 0x1620, 0x1628, 0x1630};
-        fprintf(stderr, "  FOV scan (looking for ~%.1f):", g_fov);
-        for (int i = 0; i < 12; i++) {
-            float fv;
-            if (mem_read(&g_tgt, g_pcm + fov_cands[i], &fv, 4) &&
-                fabsf(fv - (float)g_fov) < 1.0f)
-                fprintf(stderr, " +0x%x=%.2f!", fov_cands[i], fv);
-        }
-        fprintf(stderr, "\n");
-    }
-
-    /* byte-level diff of PCM 0 to PROBE_SZ */
-    uint8_t *pcm_a = malloc(PROBE_SZ);
-    uint8_t *pcm_b = malloc(PROBE_SZ);
-    uint8_t *pc_a  = malloc(PROBE_PC_SZ);
-    uint8_t *pc_b  = malloc(PROBE_PC_SZ);
-    if (!pcm_a || !pcm_b || !pc_a || !pc_b) {
-        fprintf(stderr, "  malloc fallito\n");
-        free(pcm_a); free(pcm_b); free(pc_a); free(pc_b);
-        return;
-    }
-
-    /* snapshot A: stay still */
-    fprintf(stderr, "\n  FERMO! Non toccare per 3 secondi...\n");
-    sleep(3);
-    bool pcm_ok_a = mem_read(&g_tgt, g_pcm, pcm_a, PROBE_SZ);
-    bool pc_ok_a  = mem_read(&g_tgt, g_pc,  pc_a,  PROBE_PC_SZ);
-    fprintf(stderr, "  snapshot A: PCM %s (%d bytes), PC %s (%d bytes)\n",
-            pcm_ok_a ? "OK" : "FAIL", PROBE_SZ,
-            pc_ok_a ? "OK" : "FAIL", PROBE_PC_SZ);
-
-    /* user moves camera */
-    fprintf(stderr, "\n  >>> GIRA LA CAMERA TANTO! Hai 5 secondi <<<\n");
-    sleep(5);
-
-    /* snapshot B: after camera move */
-    bool pcm_ok_b = pcm_ok_a && mem_read(&g_tgt, g_pcm, pcm_b, PROBE_SZ);
-    bool pc_ok_b  = pc_ok_a  && mem_read(&g_tgt, g_pc,  pc_b,  PROBE_PC_SZ);
-    fprintf(stderr, "  snapshot B: PCM %s, PC %s\n",
-            pcm_ok_b ? "OK" : "FAIL", pc_ok_b ? "OK" : "FAIL");
-
-    int best_off = -1, best_in_pc = 0;
-    double best_score = 0;
-
-    /* compare PCM */
-    if (pcm_ok_b) {
-        int changes = 0;
-        for (int i = 0; i < PROBE_SZ; i++)
-            if (pcm_a[i] != pcm_b[i]) changes++;
-
-        fprintf(stderr, "\n  PCM: %d bytes cambiati su %d (0x%x)\n",
-                changes, PROBE_SZ, PROBE_SZ);
-
-        if (changes > 0) {
-            /* report all changed 8-byte-aligned double values */
-            fprintf(stderr, "  PCM cambiamenti (doubles):\n");
-            int reported = 0;
-            for (int off = 0; off + 8 <= PROBE_SZ && reported < 60; off += 8) {
-                bool any = false;
-                for (int b = 0; b < 8; b++)
-                    if (pcm_a[off + b] != pcm_b[off + b]) { any = true; break; }
-                if (!any) continue;
-
-                double da, db;
-                memcpy(&da, pcm_a + off, 8);
-                memcpy(&db, pcm_b + off, 8);
-                float fa, fb;
-                memcpy(&fa, pcm_a + off, 4);
-                memcpy(&fb, pcm_b + off, 4);
-
-                fprintf(stderr, "    PCM+0x%04x: d=%.4f->%.4f  f=%.4f->%.4f\n",
-                        off, da, db, fa, fb);
-                reported++;
-
-                /* check if this looks like rotation (pitch/yaw as doubles) */
-                if (isfinite(db) && fabs(db) <= 720.0 && fabs(da) <= 720.0 &&
-                    fabs(db - da) > 0.5) {
-                    double score = fabs(db - da);
-                    if (score > best_score) {
-                        best_score = score;
-                        best_off = off;
-                        best_in_pc = 0;
-                    }
-                }
-            }
-            if (reported == 0)
-                fprintf(stderr, "    (nessun double allineato cambiato)\n");
-        }
-    }
-
-    /* compare PC */
-    if (pc_ok_b) {
-        int changes = 0;
-        for (int i = 0; i < PROBE_PC_SZ; i++)
-            if (pc_a[i] != pc_b[i]) changes++;
-
-        fprintf(stderr, "\n  PC: %d bytes cambiati su %d (0x%x)\n",
-                changes, PROBE_PC_SZ, PROBE_PC_SZ);
-
-        if (changes > 0) {
-            fprintf(stderr, "  PC cambiamenti (doubles):\n");
-            int reported = 0;
-            for (int off = 0; off + 8 <= PROBE_PC_SZ && reported < 60; off += 8) {
-                bool any = false;
-                for (int b = 0; b < 8; b++)
-                    if (pc_a[off + b] != pc_b[off + b]) { any = true; break; }
-                if (!any) continue;
-
-                double da, db;
-                memcpy(&da, pc_a + off, 8);
-                memcpy(&db, pc_b + off, 8);
-
-                fprintf(stderr, "    PC+0x%04x: d=%.4f->%.4f\n", off, da, db);
-                reported++;
-
-                if (isfinite(db) && fabs(db) <= 720.0 && fabs(da) <= 720.0 &&
-                    fabs(db - da) > 0.5) {
-                    double score = fabs(db - da);
-                    if (score > best_score) {
-                        best_score = score;
-                        best_off = off;
-                        best_in_pc = 1;
-                    }
-                }
-            }
-        }
-    }
-
-    /* use best found rotation candidate */
-    if (best_off >= 0) {
-        /* read 24 bytes as 3 doubles: pitch, yaw, roll */
-        uint64_t base = best_in_pc ? g_pc : g_pcm;
-        double rot[3];
-        if (mem_read(&g_tgt, base + best_off, rot, 24)) {
-            g_cam_found = true;
-            g_cam_rot_off = best_off;
-            g_cam_rot_in_pc = (bool)best_in_pc;
-            g_cam_rot_float = false;
-            g_cam_pos_off = -1;
-            fprintf(stderr, "\n  >>> CAMERA TROVATA: %s+0x%x (%.1f, %.1f, %.1f) <<<\n",
-                    best_in_pc ? "PC" : "PCM", best_off,
-                    rot[0], rot[1], rot[2]);
-        }
-    }
-
-    /* also check the specific calculated offsets regardless of diff */
-    if (!g_cam_found) {
-        fprintf(stderr, "\n  Provo offset calcolati dalla struct layout...\n");
-        struct { const char *name; int off; bool in_pc; } tries[] = {
-            {"CCP@0x1570 rot", 0x1598, false},
-            {"CCP@0x1580 rot", 0x15A0, false},
-            {"CCP@0x1590 rot", 0x15B8, false},
-            {"CCP@0x15A0 rot", 0x15C0, false},
-            {"CCP@0x15A0 rot+8", 0x15C8, false},
-            {"PC CtrlRot", 0x290, true},
-            {"PC CtrlRot", 0x298, true},
-            {"PC CtrlRot", 0x2A0, true},
-            {"PC CtrlRot", 0x2B0, true},
-            {"PC CtrlRot", 0x2C0, true},
-            {"PC CtrlRot", 0x2D0, true},
-            {"PC CtrlRot", 0x2D8, true},
-            {"PC CtrlRot", 0x2E0, true},
-        };
-        for (int i = 0; i < 13; i++) {
-            uint64_t base = tries[i].in_pc ? g_pc : g_pcm;
-            double rot[3];
-            if (!mem_read(&g_tgt, base + tries[i].off, rot, 24)) continue;
-            if (!isfinite(rot[0]) || !isfinite(rot[1]) || !isfinite(rot[2])) continue;
-            if (fabs(rot[0]) > 720 || fabs(rot[1]) > 720) continue;
-            fprintf(stderr, "    %s+0x%x: (%.4f, %.4f, %.4f)\n",
-                    tries[i].in_pc ? "PC" : "PCM", tries[i].off,
-                    rot[0], rot[1], rot[2]);
-            /* use first non-zero rotation-like value if diff found nothing */
-            if (!g_cam_found &&
-                (fabs(rot[0]) > 0.01 || fabs(rot[1]) > 0.01) &&
-                fabs(rot[0]) <= 90 && fabs(rot[1]) <= 360) {
-                g_cam_found = true;
-                g_cam_rot_off = tries[i].off;
-                g_cam_rot_in_pc = tries[i].in_pc;
-                g_cam_rot_float = false;
-                g_cam_pos_off = -1;
-                fprintf(stderr, "    >>> usando questo: %s <<<\n", tries[i].name);
-            }
-        }
-    }
-
-    if (!g_cam_found) {
-        fprintf(stderr, "\n  !!! CAMERA NON TROVATA — zero bytes changed !!!\n");
-        fprintf(stderr, "  Possibili cause:\n");
-        fprintf(stderr, "    1. Camera rotation e' criptata/obfuscata\n");
-        fprintf(stderr, "    2. E' in una struttura diversa (non PCM/PC)\n");
-        fprintf(stderr, "    3. Non hai girato abbastanza la camera\n");
-    }
-
-    free(pcm_a); free(pcm_b); free(pc_a); free(pc_b);
-}
+/* probe_camera removed in v11 — camera rotation from touch input */
 
 /* ---- per-frame camera read ---- */
 
@@ -741,55 +502,36 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov)
     if (fov_f < 30.0f || fov_f > 150.0f) return false;
     *fov = (double)fov_f;
 
-    if (!g_cam_found) return false;
+    if (!g_touch_ok) return false;
 
-    /* rotation */
-    uint64_t rot_base = g_cam_rot_in_pc ? g_pc : g_pcm;
-    if (g_cam_rot_float) {
-        float r[3];
-        if (!mem_read(&g_tgt, rot_base + g_cam_rot_off, r, 12)) return false;
-        if (!isfinite(r[0]) || !isfinite(r[1]) || !isfinite(r[2])) return false;
-        rot->pitch = (double)r[0];
-        rot->yaw   = (double)r[1];
-        rot->roll  = (double)r[2];
-    } else {
-        double r[3];
-        if (!mem_read(&g_tgt, rot_base + g_cam_rot_off, r, 24)) return false;
-        if (!isfinite(r[0]) || !isfinite(r[1]) || !isfinite(r[2])) return false;
-        rot->pitch = r[0];
-        rot->yaw   = r[1];
-        rot->roll  = r[2];
+    /* rotation from touch tracking */
+    double yaw, pitch;
+    touch_get(&yaw, &pitch);
+    rot->pitch = pitch;
+    rot->yaw   = yaw;
+    rot->roll  = 0.0;
+
+    /* position: entity fallback — pick first alive entity, offset by camera */
+    int best = -1;
+    for (int i = 0; i < g_nents; i++) {
+        if (g_ents[i].moved && g_ents[i].fail <= FAIL_LIMIT) {
+            best = i;
+            break;
+        }
     }
-
-    /* position: from PCM if we found it, otherwise entity fallback */
-    if (g_cam_pos_off >= 0) {
-        double p[3];
-        if (!mem_read(&g_tgt, g_pcm + g_cam_pos_off, p, 24)) return false;
-        if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) return false;
-        *pos = vec3_make(p[0], p[1], p[2]);
-    } else {
-        int best = -1;
+    if (best < 0) {
         for (int i = 0; i < g_nents; i++) {
-            if (g_ents[i].moved && g_ents[i].fail <= FAIL_LIMIT) {
-                best = i;
-                break;
-            }
+            if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
         }
-        if (best < 0) {
-            for (int i = 0; i < g_nents; i++) {
-                if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
-            }
-        }
-        if (best < 0) return false;
-
-        basis3 b = rot_to_basis(*rot);
-        double bk = 300.0, up = 150.0;
-        *pos = vec3_make(
-            g_ents[best].x - b.forward.x * bk + b.up.x * up,
-            g_ents[best].y - b.forward.y * bk + b.up.y * up,
-            g_ents[best].z - b.forward.z * bk + b.up.z * up
-        );
     }
+    if (best < 0) return false;
+
+    basis3 b = rot_to_basis(*rot);
+    *pos = vec3_make(
+        g_ents[best].x - b.forward.x * 300.0 + b.up.x * 150.0,
+        g_ents[best].y - b.forward.y * 300.0 + b.up.y * 150.0,
+        g_ents[best].z - b.forward.z * 300.0 + b.up.z * 150.0
+    );
 
     return true;
 }
@@ -890,8 +632,6 @@ static void run_loop(void)
 
     int frame = 0;
     int movers_shown = 0;
-    double prev_rot_pitch = 0, prev_rot_yaw = 0;
-    int cam_static_count = 0;
     struct timespec last_disc;
     clock_gettime(CLOCK_MONOTONIC, &last_disc);
 
@@ -940,26 +680,6 @@ static void run_loop(void)
             size_t elen = proto_encode_frame(NULL, 0, empty, sizeof(empty));
             if (elen > 0) ipc_send(&link, empty, elen);
             movers_shown = 0;
-        }
-
-        /* camera static detection: if rotation hasn't changed in 250 frames, re-probe */
-        if (cam_ok) {
-            if (fabs(cam_rot.pitch - prev_rot_pitch) < 0.01 &&
-                fabs(cam_rot.yaw - prev_rot_yaw) < 0.01) {
-                cam_static_count++;
-            } else {
-                cam_static_count = 0;
-            }
-            prev_rot_pitch = cam_rot.pitch;
-            prev_rot_yaw = cam_rot.yaw;
-            if (cam_static_count >= 500) {
-                fprintf(stderr, "[cam] rotazione statica per %d frame a %s+0x%x, ri-probe...\n",
-                        cam_static_count,
-                        g_cam_rot_in_pc ? "PC" : "PCM", g_cam_rot_off);
-                g_cam_found = false;
-                probe_camera();
-                cam_static_count = 0;
-            }
         }
 
         if (frame > 0 && frame % STATS_FRAMES == 0) {
@@ -1037,8 +757,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v10 ===\n");
-    fprintf(stderr, "Camera probe: byte-diff + offset calcolati da layout UE5\n");
+    fprintf(stderr, "=== ojbsd v11 — touch rotation ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -1104,15 +823,20 @@ int main(int argc, char **argv)
             continue;
         }
 
-        /* THE PROBE: byte-level diff of PCM + PC to find camera rotation */
-        g_cam_found = false;
-        probe_camera();
+        /* touch-based camera rotation */
+        if (!g_touch_ok) {
+            fprintf(stderr, "  init touch...\n");
+            g_touch_ok = (touch_init() == 0);
+            if (!g_touch_ok)
+                fprintf(stderr, "  !!! touch fallito — boxes non appariranno\n");
+        }
 
-        fprintf(stderr, "\n=== LOOP: %d entita | camera %s ===\n",
-                g_nents, g_cam_found ? "OK" : "NON TROVATA (provo comunque)");
+        fprintf(stderr, "\n=== LOOP: %d entita | touch %s ===\n",
+                g_nents, g_touch_ok ? "OK" : "NO");
 
         run_loop();
     }
 
+    if (g_touch_ok) touch_stop();
     return 0;
 }
