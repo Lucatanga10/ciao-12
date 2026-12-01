@@ -1,11 +1,12 @@
 /*
- * ojbsd v13 — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v14 — real-time ESP daemon for Fortnite Android (build CL-60803671)
  *
- * v13: camera lock (stops jumping between entities), touch largest-delta
- *      filter (ignores joystick, only camera swipes), entity scanner with
- *      25 position offsets (up from 6), cumulative movement tracking to
- *      pick the entity that moves most (likely local player), faster
- *      rediscovery (15s), tighter dedup (50 UU).
+ * v14: pawn finder via Controller pointer scan (finds local player actor),
+ *      actor-level position scan (ReplicatedMovement), stable camera lock
+ *      (no more teleporting between entities), Z-filter for junk entities.
+ *
+ * v13: touch largest-delta filter, entity scanner 25 offsets, cumulative
+ *      movement tracking, faster rediscovery (15s).
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -69,9 +70,11 @@
 
 typedef struct {
     uint64_t sub;
+    uint64_t actor;
     uint16_t pos_off;
     double   x, y, z;
     bool     moved;
+    bool     is_local;
     int      last_move_frame;
     int      fail;
     double   cum_move;
@@ -93,6 +96,8 @@ static bool g_touch_ok;
 
 static uint64_t g_cam_sub;
 static int      g_cam_frame;
+static uint64_t g_pawn_addr;
+static int      g_pawn_ctrl_off;
 
 /* ---- signal ---- */
 
@@ -307,6 +312,36 @@ static uint64_t find_pl(tarr_t *best)
 
 /* ---- entity collection (broad scan) ---- */
 
+static void add_entity(uint64_t sub, uint64_t actor, uint16_t poff,
+                       double x, double y, double z, bool is_local)
+{
+    if (g_nents >= MAX_ENTS) return;
+    bool pos_dup = false;
+    for (int di = 0; di < g_nents; di++) {
+        double ddx = fabs(x - g_ents[di].x);
+        double ddy = fabs(y - g_ents[di].y);
+        double ddz = fabs(z - g_ents[di].z);
+        if (ddx < 50.0 && ddy < 50.0 && ddz < 50.0) {
+            if (is_local) g_ents[di].is_local = true;
+            pos_dup = true;
+            break;
+        }
+    }
+    if (pos_dup) return;
+    g_ents[g_nents].sub = sub;
+    g_ents[g_nents].actor = actor;
+    g_ents[g_nents].pos_off = poff;
+    g_ents[g_nents].x = x;
+    g_ents[g_nents].y = y;
+    g_ents[g_nents].z = z;
+    g_ents[g_nents].moved = false;
+    g_ents[g_nents].is_local = is_local;
+    g_ents[g_nents].last_move_frame = 0;
+    g_ents[g_nents].fail = 0;
+    g_ents[g_nents].cum_move = 0.0;
+    g_nents++;
+}
+
 static int collect_ents(uint64_t arr_data, uint32_t cnt)
 {
     uint32_t n = cnt > MAX_ACTORS ? MAX_ACTORS : cnt;
@@ -315,6 +350,16 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
 
     if (!actors) return 0;
     if (!mem_read(&g_tgt, arr_data, actors, n * 8)) { free(actors); return 0; }
+
+    static const int pref[] = {
+        0x200, 0x208, 0x210,
+        0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x1F8,
+        0x1A0, 0x1A8, 0x1B0, 0x1B8, 0x1C0, 0x1C8,
+        0x100, 0x108, 0x110, 0x118, 0x120, 0x128,
+        0x130, 0x138, 0x140,
+        0x220, 0x228
+    };
+    static const int npref = sizeof(pref) / sizeof(pref[0]);
 
     for (uint32_t i = 0; i < n && g_nents < MAX_ENTS; i++) {
         if (!ptr_ok(actors[i])) continue;
@@ -326,8 +371,40 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
         uint8_t abuf[ABUF_SZ];
         if (!mem_read(&g_tgt, actors[i], abuf, ABUF_SZ)) continue;
 
-        int subs_hit = 0;
+        /* pawn detection: scan for Controller pointer == g_pc */
+        bool actor_is_pawn = false;
+        for (int co = 0x248; co + 8 <= ABUF_SZ; co += 8) {
+            uint64_t cval;
+            memcpy(&cval, abuf + co, 8);
+            if (cval == g_pc) {
+                actor_is_pawn = true;
+                if (g_pawn_addr != actors[i]) {
+                    g_pawn_addr = actors[i];
+                    g_pawn_ctrl_off = co;
+                    fprintf(stderr, "[pawn] found actor 0x%llx Controller==PC at +0x%X\n",
+                            (unsigned long long)actors[i], co);
+                }
+                break;
+            }
+        }
 
+        /* actor-level position scan (catches ReplicatedMovement etc.) */
+        for (int pi = 0; pi < npref; pi++) {
+            int poff = pref[pi];
+            if (poff + 24 > ABUF_SZ) continue;
+            if (looks_like_string(abuf, poff, ABUF_SZ)) continue;
+            double x, y, z;
+            memcpy(&x, abuf + poff, 8);
+            memcpy(&y, abuf + poff + 8, 8);
+            memcpy(&z, abuf + poff + 16, 8);
+            if (!valid_pos(x, y, z)) continue;
+            int before = g_nents;
+            add_entity(actors[i], actors[i], (uint16_t)poff, x, y, z, actor_is_pawn);
+            if (g_nents > before) { found++; break; }
+        }
+
+        /* sub-object position scan */
+        int subs_hit = 0;
         for (int soff = 0x28; soff + 8 <= ABUF_SZ &&
              subs_hit < MAX_SUBS_PER_ACTOR && g_nents < MAX_ENTS; soff += 8) {
             uint64_t sub;
@@ -344,17 +421,8 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
             uint8_t sbuf[SBUF_SZ];
             if (!mem_read(&g_tgt, sub, sbuf, SBUF_SZ)) continue;
 
-            static const int pref[] = {
-                0x200, 0x208, 0x210,
-                0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x1F8,
-                0x1A0, 0x1A8, 0x1B0, 0x1B8, 0x1C0, 0x1C8,
-                0x100, 0x108, 0x110, 0x118, 0x120, 0x128,
-                0x130, 0x138, 0x140,
-                0x220, 0x228
-            };
             bool got = false;
-
-            for (int pi = 0; pi < 25 && !got; pi++) {
+            for (int pi = 0; pi < npref && !got; pi++) {
                 int poff = pref[pi];
                 if (poff + 24 > SBUF_SZ) continue;
                 if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
@@ -363,27 +431,7 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
                 memcpy(&y, sbuf + poff + 8, 8);
                 memcpy(&z, sbuf + poff + 16, 8);
                 if (!valid_pos(x, y, z)) continue;
-                bool pos_dup = false;
-                for (int di = 0; di < g_nents; di++) {
-                    double dx = fabs(x - g_ents[di].x);
-                    double dy = fabs(y - g_ents[di].y);
-                    double dz = fabs(z - g_ents[di].z);
-                    if (dx < 50.0 && dy < 50.0 && dz < 50.0) {
-                        pos_dup = true;
-                        break;
-                    }
-                }
-                if (pos_dup) continue;
-                g_ents[g_nents].sub = sub;
-                g_ents[g_nents].pos_off = (uint16_t)poff;
-                g_ents[g_nents].x = x;
-                g_ents[g_nents].y = y;
-                g_ents[g_nents].z = z;
-                g_ents[g_nents].moved = false;
-                g_ents[g_nents].last_move_frame = 0;
-                g_ents[g_nents].fail = 0;
-                g_ents[g_nents].cum_move = 0.0;
-                g_nents++;
+                add_entity(sub, actors[i], (uint16_t)poff, x, y, z, actor_is_pawn);
                 found++;
                 subs_hit++;
                 got = true;
@@ -524,58 +572,54 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
     rot->yaw   = yaw;
     rot->roll  = 0.0;
 
-    /* camera entity selection — lock by sub pointer, switch only on failure
-     * or staleness. Prefer the entity with highest cumulative movement. */
     int best = -1;
 
-    /* try locked entity */
-    if (g_cam_sub) {
+    /* priority 1: local player pawn (found via Controller==PC scan) */
+    for (int i = 0; i < g_nents; i++) {
+        if (g_ents[i].is_local && g_ents[i].fail <= FAIL_LIMIT) {
+            best = i;
+            break;
+        }
+    }
+
+    /* priority 2: existing camera lock (NEVER switch — no teleporting) */
+    if (best < 0 && g_cam_sub) {
         for (int i = 0; i < g_nents; i++) {
             if (g_ents[i].sub == g_cam_sub && g_ents[i].fail <= FAIL_LIMIT) {
                 best = i;
                 break;
             }
         }
-        /* check staleness: if locked entity hasn't moved in CAM_STALE frames,
-         * and another entity has much more cumulative movement, switch */
-        if (best >= 0 && frame - g_cam_frame > CAM_STALE) {
-            int alt = -1;
-            double alt_cum = 0;
-            for (int i = 0; i < g_nents; i++) {
-                if (i == best) continue;
-                if (g_ents[i].fail <= FAIL_LIMIT && g_ents[i].cum_move > alt_cum) {
-                    alt_cum = g_ents[i].cum_move;
-                    alt = i;
-                }
-            }
-            if (alt >= 0 && alt_cum > g_ents[best].cum_move * 2.0 && alt_cum > 100.0) {
-                fprintf(stderr, "[cam] switch e%d(cum=%.0f) -> e%d(cum=%.0f)\n",
-                        best, g_ents[best].cum_move, alt, alt_cum);
-                best = alt;
-                g_cam_sub = g_ents[alt].sub;
-                g_cam_frame = frame;
-            }
-        }
     }
 
-    /* no lock or lock failed — pick highest cumulative movement */
+    /* priority 3: first entity with movement */
     if (best < 0) {
         double best_cum = -1;
         for (int i = 0; i < g_nents; i++) {
-            if (g_ents[i].fail <= FAIL_LIMIT && g_ents[i].cum_move > best_cum) {
+            if (g_ents[i].fail <= FAIL_LIMIT && g_ents[i].moved &&
+                g_ents[i].cum_move > best_cum) {
                 best_cum = g_ents[i].cum_move;
                 best = i;
             }
         }
-        if (best < 0) {
-            for (int i = 0; i < g_nents; i++) {
-                if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
-            }
-        }
-        if (best < 0) return false;
-        g_cam_sub = g_ents[best].sub;
-        g_cam_frame = frame;
     }
+
+    /* priority 4: first alive entity */
+    if (best < 0) {
+        for (int i = 0; i < g_nents; i++) {
+            if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
+        }
+    }
+
+    if (best < 0) return false;
+
+    if (g_cam_sub != g_ents[best].sub) {
+        fprintf(stderr, "[cam] lock e%d sub=0x%llx%s\n",
+                best, (unsigned long long)g_ents[best].sub,
+                g_ents[best].is_local ? " (PAWN)" : "");
+        g_cam_sub = g_ents[best].sub;
+    }
+    g_cam_frame = frame;
 
     basis3 b = rot_to_basis(*rot);
     *pos = vec3_make(
@@ -742,10 +786,13 @@ static void run_loop(void)
                     double ddy = g_ents[di].y - cam_pos.y;
                     double ddz = g_ents[di].z - cam_pos.z;
                     double dd = sqrt(ddx*ddx + ddy*ddy + ddz*ddz);
+                    const char *tag = "";
+                    if (g_ents[di].is_local) tag = " <PAWN>";
+                    else if (g_ents[di].sub == g_cam_sub) tag = " <CAM>";
                     fprintf(stderr, "  e%d: (%.0f,%.0f,%.0f) d=%.0f mov=%d cum=%.0f fail=%d%s\n",
                             di, g_ents[di].x, g_ents[di].y, g_ents[di].z,
                             dd, g_ents[di].moved, g_ents[di].cum_move, g_ents[di].fail,
-                            g_ents[di].sub == g_cam_sub ? " <CAM>" : "");
+                            tag);
                 }
             }
         } else {
@@ -801,6 +848,7 @@ static void run_loop(void)
                                 g_ents[nj].y = saved[si].y;
                                 g_ents[nj].z = saved[si].z;
                                 g_ents[nj].cum_move = saved[si].cum_move;
+                                g_ents[nj].is_local = g_ents[nj].is_local || saved[si].is_local;
                                 dup = true;
                                 break;
                             }
@@ -831,7 +879,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v13 — camera lock ===\n");
+    fprintf(stderr, "=== ojbsd v14 — pawn finder ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -890,6 +938,16 @@ int main(int argc, char **argv)
             cells = follow_cells(&pl_arr, dom);
         }
         fprintf(stderr, "  celle=%d | entita totali=%d\n", cells, g_nents);
+
+        if (g_pawn_addr) {
+            fprintf(stderr, "  PAWN trovato! actor=0x%llx ctrl_off=+0x%X\n",
+                    (unsigned long long)g_pawn_addr, g_pawn_ctrl_off);
+            int lc = 0;
+            for (int li = 0; li < g_nents; li++) if (g_ents[li].is_local) lc++;
+            fprintf(stderr, "  entita local=%d\n", lc);
+        } else {
+            fprintf(stderr, "  pawn NON trovato (Controller!=PC in %d attori)\n", g_nents);
+        }
 
         if (g_nents == 0) {
             fprintf(stderr, "  nessuna entita\n");
