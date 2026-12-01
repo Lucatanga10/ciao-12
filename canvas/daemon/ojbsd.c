@@ -1,12 +1,15 @@
 /*
- * ojbsd v14 — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v15 — diagnostic: memory diff scanner + vtable census
  *
- * v14: pawn finder via Controller pointer scan (finds local player actor),
- *      actor-level position scan (ReplicatedMovement), stable camera lock
- *      (no more teleporting between entities), Z-filter for junk entities.
+ * v15: memory diff tracker (every 25 frames, diff 0x800 bytes from each
+ *      entity's actor and sub-object, report which entities have LIVE
+ *      changing memory and at which offsets), vtable census (count actors
+ *      per class to identify player-class actors vs world objects),
+ *      entity detail logging (vtable, addresses, offsets at init).
+ *      Extended sub-object buffer (0x600), full-range actor position scan.
  *
- * v13: touch largest-delta filter, entity scanner 25 offsets, cumulative
- *      movement tracking, faster rediscovery (15s).
+ * v14: pawn finder via Controller pointer scan, actor-level position scan,
+ *      stable camera lock (no more teleporting).
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -54,7 +57,7 @@
 #define MAX_ACTORS   3000
 #define MAX_CELLS    30
 #define ABUF_SZ      0x380
-#define SBUF_SZ      0x500
+#define SBUF_SZ      0x600
 #define MAX_SUBS_PER_ACTOR 8
 #define CHAR_HEIGHT  190.0
 #define MIN_BOX_PX   3.0f
@@ -98,6 +101,20 @@ static uint64_t g_cam_sub;
 static int      g_cam_frame;
 static uint64_t g_pawn_addr;
 static int      g_pawn_ctrl_off;
+
+/* ---- diff tracking ---- */
+
+#define DIFF_ENTS     8
+#define DIFF_BUF      0x800
+#define DIFF_INTERVAL 25
+
+static uint8_t  g_diff_abuf[DIFF_ENTS][DIFF_BUF];
+static uint8_t  g_diff_sbuf[DIFF_ENTS][DIFF_BUF];
+static uint64_t g_diff_actor[DIFF_ENTS];
+static uint64_t g_diff_sub[DIFF_ENTS];
+static bool     g_diff_has_prev[DIFF_ENTS];
+static int      g_diff_live[DIFF_ENTS];
+static int      g_diff_checks;
 
 /* ---- signal ---- */
 
@@ -352,12 +369,32 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
     if (!mem_read(&g_tgt, arr_data, actors, n * 8)) { free(actors); return 0; }
 
     static const int pref[] = {
-        0x200, 0x208, 0x210,
         0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x1F8,
+        0x200, 0x208, 0x210,
         0x1A0, 0x1A8, 0x1B0, 0x1B8, 0x1C0, 0x1C8,
         0x100, 0x108, 0x110, 0x118, 0x120, 0x128,
-        0x130, 0x138, 0x140,
-        0x220, 0x228
+        0x130, 0x138, 0x140, 0x148, 0x150, 0x158,
+        0x160, 0x168, 0x170, 0x178, 0x180, 0x188, 0x190, 0x198,
+        0x220, 0x228, 0x230, 0x238, 0x240, 0x248,
+        0x250, 0x258, 0x260, 0x268, 0x270, 0x278,
+        0x280, 0x288, 0x290, 0x298, 0x2A0, 0x2A8,
+        0x2B0, 0x2B8, 0x2C0, 0x2C8, 0x2D0, 0x2D8,
+        0x2E0, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308,
+        0x310, 0x318, 0x320, 0x328, 0x330, 0x338,
+        0x340, 0x348, 0x350, 0x358, 0x360, 0x368,
+        0x370, 0x378, 0x380, 0x388, 0x390, 0x398,
+        0x3A0, 0x3A8, 0x3B0, 0x3B8, 0x3C0, 0x3C8,
+        0x3D0, 0x3D8, 0x3E0, 0x3E8, 0x3F0, 0x3F8,
+        0x400, 0x408, 0x410, 0x418, 0x420, 0x428,
+        0x430, 0x438, 0x440, 0x448, 0x450, 0x458,
+        0x460, 0x468, 0x470, 0x478, 0x480, 0x488,
+        0x490, 0x498, 0x4A0, 0x4A8, 0x4B0, 0x4B8,
+        0x4C0, 0x4C8, 0x4D0, 0x4D8, 0x4E0, 0x4E8,
+        0x4F0, 0x4F8, 0x500, 0x508, 0x510, 0x518,
+        0x520, 0x528, 0x530, 0x538, 0x540, 0x548,
+        0x550, 0x558, 0x560, 0x568, 0x570, 0x578,
+        0x580, 0x588, 0x590, 0x598, 0x5A0, 0x5A8,
+        0x5B0, 0x5B8, 0x5C0, 0x5C8, 0x5D0, 0x5D8,
     };
     static const int npref = sizeof(pref) / sizeof(pref[0]);
 
@@ -388,10 +425,8 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
             }
         }
 
-        /* actor-level position scan (catches ReplicatedMovement etc.) */
-        for (int pi = 0; pi < npref; pi++) {
-            int poff = pref[pi];
-            if (poff + 24 > ABUF_SZ) continue;
+        /* actor-level position scan — full range (catches ReplicatedMovement etc.) */
+        for (int poff = 0x100; poff + 24 <= ABUF_SZ; poff += 8) {
             if (looks_like_string(abuf, poff, ABUF_SZ)) continue;
             double x, y, z;
             memcpy(&x, abuf + poff, 8);
@@ -817,6 +852,88 @@ static void run_loop(void)
             fprintf(stderr, "\n");
         }
 
+        /* memory diff check — detect live-updating entities */
+        if (frame > 0 && frame % DIFF_INTERVAL == 0) {
+            g_diff_checks++;
+            int de = g_nents < DIFF_ENTS ? g_nents : DIFF_ENTS;
+            for (int di = 0; di < de; di++) {
+                uint8_t abuf[DIFF_BUF], sbuf[DIFF_BUF];
+                memset(abuf, 0, DIFF_BUF);
+                memset(sbuf, 0, DIFF_BUF);
+                bool aok = mem_read(&g_tgt, g_ents[di].actor, abuf, DIFF_BUF);
+                bool sok = mem_read(&g_tgt, g_ents[di].sub, sbuf, DIFF_BUF);
+
+                if (g_diff_has_prev[di] &&
+                    g_diff_actor[di] == g_ents[di].actor &&
+                    g_diff_sub[di] == g_ents[di].sub) {
+                    int achg = 0, schg = 0;
+                    if (aok) for (int b = 0; b < DIFF_BUF; b++)
+                        if (abuf[b] != g_diff_abuf[di][b]) achg++;
+                    if (sok) for (int b = 0; b < DIFF_BUF; b++)
+                        if (sbuf[b] != g_diff_sbuf[di][b]) schg++;
+
+                    if (achg > 0 || schg > 0) {
+                        g_diff_live[di]++;
+                        if (g_diff_live[di] <= 3) {
+                            fprintf(stderr, "[diff f%d] e%d LIVE: act_chg=%d sub_chg=%d\n",
+                                    frame, di, achg, schg);
+                            /* print first 3 changed 8-byte offsets in actor */
+                            if (achg > 0 && aok) {
+                                int pr = 0;
+                                for (int b = 0; b < DIFF_BUF - 7 && pr < 3; b += 8) {
+                                    bool d = false;
+                                    for (int j = 0; j < 8; j++)
+                                        if (abuf[b+j] != g_diff_abuf[di][b+j]) { d = true; break; }
+                                    if (d) {
+                                        double dv; uint64_t hv;
+                                        memcpy(&dv, abuf + b, 8);
+                                        memcpy(&hv, abuf + b, 8);
+                                        fprintf(stderr, "  act[0x%03X]=0x%llx (%.1f)\n",
+                                                b, (unsigned long long)hv, dv);
+                                        pr++;
+                                    }
+                                }
+                            }
+                            /* print first 3 changed 8-byte offsets in sub */
+                            if (schg > 0 && sok) {
+                                int pr = 0;
+                                for (int b = 0; b < DIFF_BUF - 7 && pr < 3; b += 8) {
+                                    bool d = false;
+                                    for (int j = 0; j < 8; j++)
+                                        if (sbuf[b+j] != g_diff_sbuf[di][b+j]) { d = true; break; }
+                                    if (d) {
+                                        double dv; uint64_t hv;
+                                        memcpy(&dv, sbuf + b, 8);
+                                        memcpy(&hv, sbuf + b, 8);
+                                        fprintf(stderr, "  sub[0x%03X]=0x%llx (%.1f)\n",
+                                                b, (unsigned long long)hv, dv);
+                                        pr++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (aok) memcpy(g_diff_abuf[di], abuf, DIFF_BUF);
+                if (sok) memcpy(g_diff_sbuf[di], sbuf, DIFF_BUF);
+                g_diff_actor[di] = g_ents[di].actor;
+                g_diff_sub[di] = g_ents[di].sub;
+                g_diff_has_prev[di] = true;
+            }
+
+            /* summary after 20 checks (~500 frames) */
+            if (g_diff_checks == 20) {
+                fprintf(stderr, "[diff summary] %d checks:\n", g_diff_checks);
+                for (int di = 0; di < de; di++) {
+                    fprintf(stderr, "  e%d: live=%d/20 act=0x%llx sub=0x%llx\n",
+                            di, g_diff_live[di],
+                            (unsigned long long)g_ents[di].actor,
+                            (unsigned long long)g_ents[di].sub);
+                }
+            }
+        }
+
         /* periodic re-discovery */
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -858,6 +975,8 @@ static void run_loop(void)
                     fprintf(stderr, "[rediscover] new=%d merged=%d\n",
                             new_n, g_nents);
                 }
+                /* reset diff tracker after entity list changed */
+                memset(g_diff_has_prev, 0, sizeof(g_diff_has_prev));
             }
             last_disc = now;
         }
@@ -879,7 +998,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v14 — pawn finder ===\n");
+    fprintf(stderr, "=== ojbsd v15 — diff scanner + vtable census ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -938,6 +1057,50 @@ int main(int argc, char **argv)
             cells = follow_cells(&pl_arr, dom);
         }
         fprintf(stderr, "  celle=%d | entita totali=%d\n", cells, g_nents);
+
+        /* vtable census — count actors per class in PL */
+        {
+            uint32_t cn = pl_arr.cnt > 500 ? 500 : pl_arr.cnt;
+            uint64_t *ca = calloc(cn, 8);
+            if (ca && mem_read(&g_tgt, pl_arr.data, ca, cn * 8)) {
+                uint64_t uvt[50]; int uvc[50]; int nu = 0;
+                for (uint32_t ci = 0; ci < cn; ci++) {
+                    uint64_t vt;
+                    if (!ptr_ok(ca[ci])) continue;
+                    if (!mem_read(&g_tgt, ca[ci], &vt, 8)) continue;
+                    if (!mem_in_module(&g_tgt, vt)) continue;
+                    int fi = -1;
+                    for (int v = 0; v < nu; v++) if (uvt[v] == vt) { fi = v; break; }
+                    if (fi >= 0) uvc[fi]++;
+                    else if (nu < 50) { uvt[nu] = vt; uvc[nu] = 1; nu++; }
+                }
+                fprintf(stderr, "  vtable census (%d classi in %u attori):\n", nu, cn);
+                for (int r = 0; r < 8 && r < nu; r++) {
+                    int bi = -1;
+                    for (int v = 0; v < nu; v++)
+                        if (uvc[v] > 0 && (bi < 0 || uvc[v] > uvc[bi])) bi = v;
+                    if (bi < 0) break;
+                    fprintf(stderr, "    #%d: rva=0x%llx cnt=%d\n",
+                            r, (unsigned long long)(uvt[bi] - g_tgt.module_base), uvc[bi]);
+                    uvc[bi] = 0;
+                }
+            }
+            free(ca);
+        }
+
+        /* entity detail logging — vtable + addresses + offsets */
+        fprintf(stderr, "  entity details:\n");
+        for (int ei = 0; ei < g_nents && ei < 10; ei++) {
+            uint64_t vt = 0;
+            mem_read(&g_tgt, g_ents[ei].actor, &vt, 8);
+            fprintf(stderr, "    e%d: vt=rva+0x%llx act=0x%llx sub=0x%llx off=0x%X pos=(%.0f,%.0f,%.0f)%s\n",
+                    ei, (unsigned long long)(vt - g_tgt.module_base),
+                    (unsigned long long)g_ents[ei].actor,
+                    (unsigned long long)g_ents[ei].sub,
+                    g_ents[ei].pos_off,
+                    g_ents[ei].x, g_ents[ei].y, g_ents[ei].z,
+                    g_ents[ei].is_local ? " <LOCAL>" : "");
+        }
 
         if (g_pawn_addr) {
             fprintf(stderr, "  PAWN trovato! actor=0x%llx ctrl_off=+0x%X\n",
