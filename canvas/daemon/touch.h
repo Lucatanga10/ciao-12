@@ -19,4 +19,7 @@ void touch_get(double *yaw, double *pitch);
 /* Reset yaw and pitch to zero (recalibration). */
 void touch_reset(void);
 
+/* Number of SYN_REPORT events processed (diagnostic). */
+int touch_events(void);
+
 #endif /* OJBS_TOUCH_H */

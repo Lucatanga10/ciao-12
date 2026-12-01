@@ -1,10 +1,9 @@
 /*
- * ojbsd v11 — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v12 — real-time ESP daemon for Fortnite Android (build CL-60803671)
  *
- * v11: camera rotation from touch input (/dev/input/eventN).
- *      Memory-based camera probe removed — PCM/PC have zero changing bytes
- *      on this build. Touch thread tracks right-side finger movement and
- *      integrates yaw/pitch. Position from entity fallback.
+ * v12: fix touch — removed camera-zone filter (blocked wrong side depending
+ *      on landscape orientation), fixed px_per_unit swap (both axes 4095),
+ *      added per-frame diagnostics for first frames + periodic.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -675,6 +674,22 @@ static void run_loop(void)
             size_t flen = proto_encode_frame(boxes, (uint16_t)count, fbuf, sizeof(fbuf));
             if (flen > 0 && !ipc_send(&link, fbuf, flen)) continue;
             movers_shown = count;
+
+            if (frame < 3 || (frame > 0 && frame % 50 == 0)) {
+                fprintf(stderr, "[dbg f%d] cam=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f) fov=%.0f boxes=%d\n",
+                        frame, cam_pos.x, cam_pos.y, cam_pos.z,
+                        cam_rot.pitch, cam_rot.yaw, fov, count);
+                int show = g_nents < 4 ? g_nents : 4;
+                for (int di = 0; di < show; di++) {
+                    double ddx = g_ents[di].x - cam_pos.x;
+                    double ddy = g_ents[di].y - cam_pos.y;
+                    double ddz = g_ents[di].z - cam_pos.z;
+                    double dd = sqrt(ddx*ddx + ddy*ddy + ddz*ddz);
+                    fprintf(stderr, "  e%d: (%.0f,%.0f,%.0f) d=%.0f mov=%d fail=%d\n",
+                            di, g_ents[di].x, g_ents[di].y, g_ents[di].z,
+                            dd, g_ents[di].moved, g_ents[di].fail);
+                }
+            }
         } else {
             uint8_t empty[OJBS_HEADER_SIZE + 2];
             size_t elen = proto_encode_frame(NULL, 0, empty, sizeof(empty));
@@ -688,9 +703,9 @@ static void run_loop(void)
                 if (g_ents[i].fail <= FAIL_LIMIT) alive++;
                 if (g_ents[i].moved) movers++;
             }
-            fprintf(stderr, "[f%d] ent=%d alive=%d mov=%d drawn=%d cam=%s",
+            fprintf(stderr, "[f%d] ent=%d alive=%d mov=%d drawn=%d cam=%s tev=%d",
                     frame, g_nents, alive, movers, movers_shown,
-                    cam_ok ? "ok" : "NO");
+                    cam_ok ? "ok" : "NO", touch_events());
             if (cam_ok)
                 fprintf(stderr, " rot=(%.1f,%.1f) fov=%.0f",
                         cam_rot.pitch, cam_rot.yaw, fov);
@@ -757,7 +772,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v11 — touch rotation ===\n");
+    fprintf(stderr, "=== ojbsd v12 — touch fix ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {

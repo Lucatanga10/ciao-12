@@ -28,9 +28,12 @@
 
 #define MAX_SLOTS       10
 #define SENS_DEFAULT    0.15     /* degrees per screen pixel */
-#define SCREEN_W        3120.0   /* landscape width  */
-#define SCREEN_H        1440.0   /* landscape height */
-#define CAM_ZONE_FRAC   0.45     /* camera zone: rightmost 55% of landscape */
+
+/* S25 Ultra physical resolution in portrait (native) orientation.
+ * Touch X spans the short axis, touch Y spans the long axis. */
+#define PORTRAIT_W      1440.0
+#define PORTRAIT_H      3120.0
+
 #define PITCH_MIN      -75.0
 #define PITCH_MAX       75.0
 
@@ -44,11 +47,11 @@ static double g_sens = SENS_DEFAULT;
 
 static int32_t g_x_max, g_y_max;
 static double  g_px_per_x, g_px_per_y;
-static int32_t g_cam_y_min;
+
+static int g_syn_count;
 
 typedef struct {
     int     active;
-    int     in_cam;
     int32_t x, y;
     int32_t last_x, last_y;
     int     has_pos;
@@ -90,7 +93,7 @@ static void process_syn(void)
 {
     for (int s = 0; s < MAX_SLOTS; s++) {
         slot_t *sl = &g_slots[s];
-        if (!sl->active || !sl->in_cam || !sl->has_pos) continue;
+        if (!sl->active || !sl->has_pos) continue;
 
         int32_t dx = sl->x - sl->last_x;
         int32_t dy = sl->y - sl->last_y;
@@ -111,6 +114,8 @@ static void process_syn(void)
         while (g_yaw < -360.0) g_yaw += 360.0;
         pthread_mutex_unlock(&g_mutex);
     }
+
+    g_syn_count++;
 }
 
 static void *reader_thread(void *arg)
@@ -140,10 +145,8 @@ static void *reader_thread(void *arg)
                 if (ev.value >= 0) {
                     g_slots[g_cur_slot].active = 1;
                     g_slots[g_cur_slot].has_pos = 0;
-                    g_slots[g_cur_slot].in_cam = 0;
                 } else {
                     g_slots[g_cur_slot].active = 0;
-                    g_slots[g_cur_slot].in_cam = 0;
                 }
                 break;
 
@@ -158,7 +161,6 @@ static void *reader_thread(void *arg)
                 if (!g_slots[g_cur_slot].has_pos) {
                     g_slots[g_cur_slot].last_y = ev.value;
                     g_slots[g_cur_slot].has_pos = 1;
-                    g_slots[g_cur_slot].in_cam = (ev.value >= g_cam_y_min);
                 }
                 break;
             }
@@ -189,25 +191,20 @@ int touch_init(void)
     g_x_max = abs_x.maximum > 0 ? abs_x.maximum : 1;
     g_y_max = abs_y.maximum > 0 ? abs_y.maximum : 1;
 
-    if (g_y_max > g_x_max) {
-        g_px_per_y = SCREEN_W / (double)g_y_max;
-        g_px_per_x = SCREEN_H / (double)g_x_max;
-    } else {
-        g_px_per_x = SCREEN_W / (double)g_x_max;
-        g_px_per_y = SCREEN_H / (double)g_y_max;
-    }
-
-    g_cam_y_min = (int32_t)((double)g_y_max * CAM_ZONE_FRAC);
+    /* Portrait phone: touch X = short axis (1440px), touch Y = long axis (3120px).
+     * This holds even when both axes report the same range (e.g. 0-4095). */
+    g_px_per_x = PORTRAIT_W / (double)g_x_max;
+    g_px_per_y = PORTRAIT_H / (double)g_y_max;
 
     fprintf(stderr, "[touch] X: 0-%d  Y: 0-%d\n", g_x_max, g_y_max);
     fprintf(stderr, "[touch] px/unit: X=%.3f Y=%.3f\n", g_px_per_x, g_px_per_y);
-    fprintf(stderr, "[touch] camera zone: Y >= %d\n", g_cam_y_min);
     fprintf(stderr, "[touch] sensitivity: %.3f deg/px\n", g_sens);
 
     memset(g_slots, 0, sizeof(g_slots));
     g_cur_slot = 0;
     g_yaw = 0.0;
     g_pitch = 0.0;
+    g_syn_count = 0;
 
     g_running = 1;
     if (pthread_create(&g_thread, NULL, reader_thread, NULL) != 0) {
@@ -244,4 +241,9 @@ void touch_reset(void)
     g_yaw = 0.0;
     g_pitch = 0.0;
     pthread_mutex_unlock(&g_mutex);
+}
+
+int touch_events(void)
+{
+    return g_syn_count;
 }
