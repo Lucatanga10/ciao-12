@@ -1,9 +1,11 @@
 /*
- * ojbsd v12 — real-time ESP daemon for Fortnite Android (build CL-60803671)
+ * ojbsd v13 — real-time ESP daemon for Fortnite Android (build CL-60803671)
  *
- * v12: fix touch — removed camera-zone filter (blocked wrong side depending
- *      on landscape orientation), fixed px_per_unit swap (both axes 4095),
- *      added per-frame diagnostics for first frames + periodic.
+ * v13: camera lock (stops jumping between entities), touch largest-delta
+ *      filter (ignores joystick, only camera swipes), entity scanner with
+ *      25 position offsets (up from 6), cumulative movement tracking to
+ *      pick the entity that moves most (likely local player), faster
+ *      rediscovery (15s), tighter dedup (50 UU).
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -50,9 +52,9 @@
 #define MAX_ENTS     500
 #define MAX_ACTORS   3000
 #define MAX_CELLS    30
-#define ABUF_SZ      0x200
+#define ABUF_SZ      0x380
 #define SBUF_SZ      0x500
-#define MAX_SUBS_PER_ACTOR 4
+#define MAX_SUBS_PER_ACTOR 8
 #define CHAR_HEIGHT  190.0
 #define MIN_BOX_PX   3.0f
 #define FRAME_US     40000
@@ -60,7 +62,8 @@
 #define MOVER_FORGET 300
 #define FAIL_LIMIT   20
 #define STATS_FRAMES 125
-#define REDISCOVER_S 30
+#define REDISCOVER_S 15
+#define CAM_STALE    200
 
 /* ---- types ---- */
 
@@ -71,6 +74,7 @@ typedef struct {
     bool     moved;
     int      last_move_frame;
     int      fail;
+    double   cum_move;
 } ent_t;
 
 /* ---- globals ---- */
@@ -86,6 +90,9 @@ static ent_t g_ents[MAX_ENTS];
 static int   g_nents;
 
 static bool g_touch_ok;
+
+static uint64_t g_cam_sub;
+static int      g_cam_frame;
 
 /* ---- signal ---- */
 
@@ -337,10 +344,17 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
             uint8_t sbuf[SBUF_SZ];
             if (!mem_read(&g_tgt, sub, sbuf, SBUF_SZ)) continue;
 
-            static const int pref[] = {0x200, 0x1A0, 0x1A8, 0x1B0, 0x208, 0x100};
+            static const int pref[] = {
+                0x200, 0x208, 0x210,
+                0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x1F8,
+                0x1A0, 0x1A8, 0x1B0, 0x1B8, 0x1C0, 0x1C8,
+                0x100, 0x108, 0x110, 0x118, 0x120, 0x128,
+                0x130, 0x138, 0x140,
+                0x220, 0x228
+            };
             bool got = false;
 
-            for (int pi = 0; pi < 6 && !got; pi++) {
+            for (int pi = 0; pi < 25 && !got; pi++) {
                 int poff = pref[pi];
                 if (poff + 24 > SBUF_SZ) continue;
                 if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
@@ -354,7 +368,7 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
                     double dx = fabs(x - g_ents[di].x);
                     double dy = fabs(y - g_ents[di].y);
                     double dz = fabs(z - g_ents[di].z);
-                    if (dx < 100.0 && dy < 100.0 && dz < 100.0) {
+                    if (dx < 50.0 && dy < 50.0 && dz < 50.0) {
                         pos_dup = true;
                         break;
                     }
@@ -368,6 +382,7 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
                 g_ents[g_nents].moved = false;
                 g_ents[g_nents].last_move_frame = 0;
                 g_ents[g_nents].fail = 0;
+                g_ents[g_nents].cum_move = 0.0;
                 g_nents++;
                 found++;
                 subs_hit++;
@@ -494,7 +509,7 @@ static int follow_cells(tarr_t *pl_arr, uint64_t dom_vt)
 
 /* ---- per-frame camera read ---- */
 
-static bool read_cam(vec3 *pos, rot3 *rot, double *fov)
+static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
 {
     float fov_f;
     if (!mem_read(&g_tgt, g_pcm + OFF_FOV, &fov_f, 4)) return false;
@@ -503,27 +518,64 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov)
 
     if (!g_touch_ok) return false;
 
-    /* rotation from touch tracking */
     double yaw, pitch;
     touch_get(&yaw, &pitch);
     rot->pitch = pitch;
     rot->yaw   = yaw;
     rot->roll  = 0.0;
 
-    /* position: entity fallback — pick first alive entity, offset by camera */
+    /* camera entity selection — lock by sub pointer, switch only on failure
+     * or staleness. Prefer the entity with highest cumulative movement. */
     int best = -1;
-    for (int i = 0; i < g_nents; i++) {
-        if (g_ents[i].moved && g_ents[i].fail <= FAIL_LIMIT) {
-            best = i;
-            break;
-        }
-    }
-    if (best < 0) {
+
+    /* try locked entity */
+    if (g_cam_sub) {
         for (int i = 0; i < g_nents; i++) {
-            if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
+            if (g_ents[i].sub == g_cam_sub && g_ents[i].fail <= FAIL_LIMIT) {
+                best = i;
+                break;
+            }
+        }
+        /* check staleness: if locked entity hasn't moved in CAM_STALE frames,
+         * and another entity has much more cumulative movement, switch */
+        if (best >= 0 && frame - g_cam_frame > CAM_STALE) {
+            int alt = -1;
+            double alt_cum = 0;
+            for (int i = 0; i < g_nents; i++) {
+                if (i == best) continue;
+                if (g_ents[i].fail <= FAIL_LIMIT && g_ents[i].cum_move > alt_cum) {
+                    alt_cum = g_ents[i].cum_move;
+                    alt = i;
+                }
+            }
+            if (alt >= 0 && alt_cum > g_ents[best].cum_move * 2.0 && alt_cum > 100.0) {
+                fprintf(stderr, "[cam] switch e%d(cum=%.0f) -> e%d(cum=%.0f)\n",
+                        best, g_ents[best].cum_move, alt, alt_cum);
+                best = alt;
+                g_cam_sub = g_ents[alt].sub;
+                g_cam_frame = frame;
+            }
         }
     }
-    if (best < 0) return false;
+
+    /* no lock or lock failed — pick highest cumulative movement */
+    if (best < 0) {
+        double best_cum = -1;
+        for (int i = 0; i < g_nents; i++) {
+            if (g_ents[i].fail <= FAIL_LIMIT && g_ents[i].cum_move > best_cum) {
+                best_cum = g_ents[i].cum_move;
+                best = i;
+            }
+        }
+        if (best < 0) {
+            for (int i = 0; i < g_nents; i++) {
+                if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
+            }
+        }
+        if (best < 0) return false;
+        g_cam_sub = g_ents[best].sub;
+        g_cam_frame = frame;
+    }
 
     basis3 b = rot_to_basis(*rot);
     *pos = vec3_make(
@@ -561,6 +613,8 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
         if (dx + dy + dz > MOVER_THRES) {
             e->moved = true;
             e->last_move_frame = frame;
+            e->cum_move += dx + dy + dz;
+            if (e->sub == g_cam_sub) g_cam_frame = frame;
         }
 
         e->x = pos[0];
@@ -659,7 +713,7 @@ static void run_loop(void)
         vec3 cam_pos;
         rot3 cam_rot;
         double fov;
-        bool cam_ok = read_cam(&cam_pos, &cam_rot, &fov);
+        bool cam_ok = read_cam(&cam_pos, &cam_rot, &fov, frame);
 
         if (cam_ok) {
             basis3 cam_basis = rot_to_basis(cam_rot);
@@ -676,18 +730,22 @@ static void run_loop(void)
             movers_shown = count;
 
             if (frame < 3 || (frame > 0 && frame % 50 == 0)) {
-                fprintf(stderr, "[dbg f%d] cam=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f) fov=%.0f boxes=%d\n",
+                int cam_idx = -1;
+                for (int ci = 0; ci < g_nents; ci++)
+                    if (g_ents[ci].sub == g_cam_sub) { cam_idx = ci; break; }
+                fprintf(stderr, "[dbg f%d] cam=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f) fov=%.0f boxes=%d lock=e%d\n",
                         frame, cam_pos.x, cam_pos.y, cam_pos.z,
-                        cam_rot.pitch, cam_rot.yaw, fov, count);
-                int show = g_nents < 4 ? g_nents : 4;
+                        cam_rot.pitch, cam_rot.yaw, fov, count, cam_idx);
+                int show = g_nents < 6 ? g_nents : 6;
                 for (int di = 0; di < show; di++) {
                     double ddx = g_ents[di].x - cam_pos.x;
                     double ddy = g_ents[di].y - cam_pos.y;
                     double ddz = g_ents[di].z - cam_pos.z;
                     double dd = sqrt(ddx*ddx + ddy*ddy + ddz*ddz);
-                    fprintf(stderr, "  e%d: (%.0f,%.0f,%.0f) d=%.0f mov=%d fail=%d\n",
+                    fprintf(stderr, "  e%d: (%.0f,%.0f,%.0f) d=%.0f mov=%d cum=%.0f fail=%d%s\n",
                             di, g_ents[di].x, g_ents[di].y, g_ents[di].z,
-                            dd, g_ents[di].moved, g_ents[di].fail);
+                            dd, g_ents[di].moved, g_ents[di].cum_move, g_ents[di].fail,
+                            g_ents[di].sub == g_cam_sub ? " <CAM>" : "");
                 }
             }
         } else {
@@ -742,6 +800,7 @@ static void run_loop(void)
                                 g_ents[nj].x = saved[si].x;
                                 g_ents[nj].y = saved[si].y;
                                 g_ents[nj].z = saved[si].z;
+                                g_ents[nj].cum_move = saved[si].cum_move;
                                 dup = true;
                                 break;
                             }
@@ -772,7 +831,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v12 — touch fix ===\n");
+    fprintf(stderr, "=== ojbsd v13 — camera lock ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {

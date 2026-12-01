@@ -91,6 +91,10 @@ static int find_touchscreen(void)
 
 static void process_syn(void)
 {
+    int best_slot = -1;
+    int32_t best_dx = 0, best_dy = 0;
+    int best_mag = 0;
+
     for (int s = 0; s < MAX_SLOTS; s++) {
         slot_t *sl = &g_slots[s];
         if (!sl->active || !sl->has_pos) continue;
@@ -100,22 +104,30 @@ static void process_syn(void)
         sl->last_x = sl->x;
         sl->last_y = sl->y;
 
-        if (dx == 0 && dy == 0) continue;
-
-        double screen_dy = (double)dy * g_px_per_y;
-        double screen_dx = (double)dx * g_px_per_x;
-
-        pthread_mutex_lock(&g_mutex);
-        g_yaw   += screen_dy * g_sens;
-        g_pitch -= screen_dx * g_sens;
-        if (g_pitch > PITCH_MAX) g_pitch = PITCH_MAX;
-        if (g_pitch < PITCH_MIN) g_pitch = PITCH_MIN;
-        while (g_yaw >  360.0) g_yaw -= 360.0;
-        while (g_yaw < -360.0) g_yaw += 360.0;
-        pthread_mutex_unlock(&g_mutex);
+        int mag = abs(dx) + abs(dy);
+        if (mag > best_mag) {
+            best_mag = mag;
+            best_slot = s;
+            best_dx = dx;
+            best_dy = dy;
+        }
     }
 
     g_syn_count++;
+
+    if (best_slot < 0 || best_mag < 5) return;
+
+    double screen_dy = (double)best_dy * g_px_per_y;
+    double screen_dx = (double)best_dx * g_px_per_x;
+
+    pthread_mutex_lock(&g_mutex);
+    g_yaw   += screen_dy * g_sens;
+    g_pitch -= screen_dx * g_sens;
+    if (g_pitch > PITCH_MAX) g_pitch = PITCH_MAX;
+    if (g_pitch < PITCH_MIN) g_pitch = PITCH_MIN;
+    while (g_yaw >  360.0) g_yaw -= 360.0;
+    while (g_yaw < -360.0) g_yaw += 360.0;
+    pthread_mutex_unlock(&g_mutex);
 }
 
 static void *reader_thread(void *arg)
