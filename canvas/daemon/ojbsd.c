@@ -1,15 +1,14 @@
 /*
- * ojbsd v17 — vtable-filtered: only pawn-class actors pass through.
+ * ojbsd v18 — draw-time vtable filter.
  *
- * Key changes from v16:
- * - Pawn vtable filter: actors whose vtable RVA doesn't match a known pawn
- *   class are skipped entirely — eliminates trees, buildings, weapons, pickups
- * - Removed Controller==PC scan (too many false positives)
- * - Removed probe_pawn_pos (diagnostic served its purpose)
- * - Local pawn via PC buffer scan (find_local_pawn): scan PlayerController
- *   buffer for pointers matching entity actor addresses
- * - build_boxes skips is_local entity instead of distance heuristic
- * - Increased buffers to 0x800 for deeper sub-object reach
+ * Key changes from v17:
+ * - Scan ALL actors for positions (like v16) — sub-object position scan
+ *   works for world objects but not for pawn actors directly
+ * - Filter at DRAW TIME: only render entities whose actor vtable matches
+ *   a known pawn class — eliminates trees, buildings, weapons from display
+ * - Local pawn via PC buffer scan (find_local_pawn)
+ * - build_boxes: vtable check per entity, skip non-pawn and is_local
+ * - Increased buffers to 0x800
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -413,7 +412,6 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
         uint64_t vt;
         if (!mem_read(&g_tgt, actors[i], &vt, 8)) continue;
         if (!mem_in_module(&g_tgt, vt)) continue;
-        if (!is_pawn_vt(vt)) continue;
 
         uint8_t abuf[ABUF_SZ];
         if (!mem_read(&g_tgt, actors[i], abuf, ABUF_SZ)) continue;
@@ -673,17 +671,47 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
         }
     }
 
-    /* priority 2: existing camera lock */
+    /* priority 2: existing camera lock if it's a pawn */
     if (best < 0 && g_cam_sub) {
         for (int i = 0; i < g_nents; i++) {
             if (g_ents[i].sub == g_cam_sub && g_ents[i].fail <= FAIL_LIMIT) {
-                best = i;
+                uint64_t cvt;
+                if (mem_read(&g_tgt, g_ents[i].actor, &cvt, 8) && is_pawn_vt(cvt))
+                    best = i;
                 break;
             }
         }
     }
 
-    /* priority 3: entity with most movement */
+    /* priority 3: pawn entity with most movement */
+    if (best < 0) {
+        double best_cum = -1;
+        for (int i = 0; i < g_nents; i++) {
+            if (g_ents[i].fail <= FAIL_LIMIT && g_ents[i].moved &&
+                g_ents[i].cum_move > best_cum) {
+                uint64_t cvt;
+                if (!mem_read(&g_tgt, g_ents[i].actor, &cvt, 8)) continue;
+                if (!is_pawn_vt(cvt)) continue;
+                best_cum = g_ents[i].cum_move;
+                best = i;
+            }
+        }
+    }
+
+    /* priority 4: any pawn entity */
+    if (best < 0) {
+        for (int i = 0; i < g_nents; i++) {
+            if (g_ents[i].fail <= FAIL_LIMIT) {
+                uint64_t cvt;
+                if (mem_read(&g_tgt, g_ents[i].actor, &cvt, 8) && is_pawn_vt(cvt)) {
+                    best = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    /* priority 5: any moving entity */
     if (best < 0) {
         double best_cum = -1;
         for (int i = 0; i < g_nents; i++) {
@@ -695,7 +723,7 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
         }
     }
 
-    /* priority 4: first alive entity */
+    /* priority 6: first alive entity */
     if (best < 0) {
         for (int i = 0; i < g_nents; i++) {
             if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
@@ -771,6 +799,13 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
         e->x = pos[0];
         e->y = pos[1];
         e->z = pos[2];
+
+        /* only draw pawn-class actors */
+        {
+            uint64_t avt;
+            if (!mem_read(&g_tgt, e->actor, &avt, 8)) continue;
+            if (!is_pawn_vt(avt)) continue;
+        }
 
         if (e->is_local) continue;
 
@@ -908,14 +943,16 @@ static void run_loop(void)
         }
 
         if (frame > 0 && frame % STATS_FRAMES == 0) {
-            int alive = 0, movers = 0, flt = 0, dbl = 0;
+            int alive = 0, movers = 0, flt = 0, dbl = 0, pawns = 0;
             for (int i = 0; i < g_nents; i++) {
                 if (g_ents[i].fail <= FAIL_LIMIT) alive++;
                 if (g_ents[i].moved) movers++;
                 if (g_ents[i].fmt == POS_FLOAT) flt++; else dbl++;
+                uint64_t evt;
+                if (mem_read(&g_tgt, g_ents[i].actor, &evt, 8) && is_pawn_vt(evt)) pawns++;
             }
-            fprintf(stderr, "[f%d] ent=%d alive=%d mov=%d drawn=%d cam=%s flt=%d dbl=%d",
-                    frame, g_nents, alive, movers, movers_shown,
+            fprintf(stderr, "[f%d] ent=%d alive=%d pawns=%d mov=%d drawn=%d cam=%s flt=%d dbl=%d",
+                    frame, g_nents, alive, pawns, movers, movers_shown,
                     cam_ok ? "ok" : "NO", flt, dbl);
             if (cam_ok)
                 fprintf(stderr, " rot=(%.1f,%.1f) fov=%.0f",
@@ -987,7 +1024,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v17 — vtable-filtered pawn ESP ===\n");
+    fprintf(stderr, "=== ojbsd v18 — draw-time vtable filter ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -1035,7 +1072,7 @@ int main(int argc, char **argv)
             continue;
         }
 
-        fprintf(stderr, "  scansione pawn vtable-filtered...\n");
+        fprintf(stderr, "  scansione ampia + filtro pawn al disegno...\n");
         int from_pl = collect_ents(pl_arr.data, pl_arr.cnt);
         fprintf(stderr, "  PL: cnt=%u div=%d ent=%d\n", pl_arr.cnt, pl_arr.div, from_pl);
 
