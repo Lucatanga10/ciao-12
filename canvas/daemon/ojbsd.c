@@ -1,15 +1,15 @@
 /*
- * ojbsd v15 — diagnostic: memory diff scanner + vtable census
+ * ojbsd v16 — pawn-focused: float position scan, pawn vtable detection,
+ *             actor-level dedup, targeted pawn position probe.
  *
- * v15: memory diff tracker (every 25 frames, diff 0x800 bytes from each
- *      entity's actor and sub-object, report which entities have LIVE
- *      changing memory and at which offsets), vtable census (count actors
- *      per class to identify player-class actors vs world objects),
- *      entity detail logging (vtable, addresses, offsets at init).
- *      Extended sub-object buffer (0x600), full-range actor position scan.
- *
- * v14: pawn finder via Controller pointer scan, actor-level position scan,
- *      stable camera lock (no more teleporting).
+ * Key changes from v15:
+ * - Float position scanning (3×float = 12 bytes) alongside double (3×double = 24 bytes)
+ * - Pawn vtable identification and actor counting per class
+ * - Per-entity position format tracking (float/double)
+ * - Actor-level dedup (one entity per unique actor address)
+ * - Targeted pawn position probe on all sub-objects
+ * - Increased actor buffer (0x600) for deeper pawn inspection
+ * - Removed diff tracking (diagnostic served, results analyzed in v15)
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -44,9 +44,7 @@
 #define OFF_PC       0x20
 #define OFF_PCM      0x338
 
-/* [pcm+0x15B0 | build CL-60803671-Android | heapscan v8 | verified live: 79.5]
- * NOTE: could be DefaultFOV, not CameraCachePrivate.POV.FOV.
- * v10 probes both theories. */
+/* [pcm+0x15B0 | build CL-60803671-Android | heapscan v8 | verified live: 79.5] */
 #define OFF_FOV      0x15B0
 
 /* ---- tunables ---- */
@@ -56,7 +54,7 @@
 #define MAX_ENTS     500
 #define MAX_ACTORS   3000
 #define MAX_CELLS    30
-#define ABUF_SZ      0x380
+#define ABUF_SZ      0x600
 #define SBUF_SZ      0x600
 #define MAX_SUBS_PER_ACTOR 8
 #define CHAR_HEIGHT  190.0
@@ -69,12 +67,17 @@
 #define REDISCOVER_S 15
 #define CAM_STALE    200
 
+/* position format */
+#define POS_DOUBLE   0
+#define POS_FLOAT    1
+
 /* ---- types ---- */
 
 typedef struct {
     uint64_t sub;
     uint64_t actor;
     uint16_t pos_off;
+    uint8_t  fmt;
     double   x, y, z;
     bool     moved;
     bool     is_local;
@@ -101,20 +104,7 @@ static uint64_t g_cam_sub;
 static int      g_cam_frame;
 static uint64_t g_pawn_addr;
 static int      g_pawn_ctrl_off;
-
-/* ---- diff tracking ---- */
-
-#define DIFF_ENTS     8
-#define DIFF_BUF      0x800
-#define DIFF_INTERVAL 25
-
-static uint8_t  g_diff_abuf[DIFF_ENTS][DIFF_BUF];
-static uint8_t  g_diff_sbuf[DIFF_ENTS][DIFF_BUF];
-static uint64_t g_diff_actor[DIFF_ENTS];
-static uint64_t g_diff_sub[DIFF_ENTS];
-static bool     g_diff_has_prev[DIFF_ENTS];
-static int      g_diff_live[DIFF_ENTS];
-static int      g_diff_checks;
+static uint64_t g_pawn_vt;
 
 /* ---- signal ---- */
 
@@ -185,6 +175,15 @@ static bool valid_pos(double x, double y, double z)
     double m = sqrt(x * x + y * y + z * z);
     if (m < 500.0 || m > 5e6) return false;
     return (fabs(x) > 50) + (fabs(y) > 50) + (fabs(z) > 50) >= 2;
+}
+
+static bool valid_pos_f(float x, float y, float z)
+{
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return false;
+    if (fabsf(x) > 5e5f || fabsf(y) > 5e5f || fabsf(z) > 5e5f) return false;
+    float m = sqrtf(x * x + y * y + z * z);
+    if (m < 500.0f || m > 5e6f) return false;
+    return (fabsf(x) > 50) + (fabsf(y) > 50) + (fabsf(z) > 50) >= 2;
 }
 
 /* ---- string filter ---- */
@@ -327,27 +326,49 @@ static uint64_t find_pl(tarr_t *best)
     return pls[bp].addr;
 }
 
-/* ---- entity collection (broad scan) ---- */
+/* ---- entity collection ---- */
 
 static void add_entity(uint64_t sub, uint64_t actor, uint16_t poff,
-                       double x, double y, double z, bool is_local)
+                       double x, double y, double z, bool is_local, uint8_t fmt)
 {
     if (g_nents >= MAX_ENTS) return;
-    bool pos_dup = false;
+
+    /* position dedup */
     for (int di = 0; di < g_nents; di++) {
         double ddx = fabs(x - g_ents[di].x);
         double ddy = fabs(y - g_ents[di].y);
         double ddz = fabs(z - g_ents[di].z);
         if (ddx < 50.0 && ddy < 50.0 && ddz < 50.0) {
-            if (is_local) g_ents[di].is_local = true;
-            pos_dup = true;
-            break;
+            if (is_local) {
+                g_ents[di].is_local = true;
+                g_ents[di].sub = sub;
+                g_ents[di].pos_off = poff;
+                g_ents[di].fmt = fmt;
+            }
+            return;
         }
     }
-    if (pos_dup) return;
+
+    /* actor dedup: one entity per unique actor (unless pawn overrides) */
+    for (int di = 0; di < g_nents; di++) {
+        if (g_ents[di].actor == actor) {
+            if (is_local) {
+                g_ents[di].is_local = true;
+                g_ents[di].sub = sub;
+                g_ents[di].pos_off = poff;
+                g_ents[di].x = x;
+                g_ents[di].y = y;
+                g_ents[di].z = z;
+                g_ents[di].fmt = fmt;
+            }
+            return;
+        }
+    }
+
     g_ents[g_nents].sub = sub;
     g_ents[g_nents].actor = actor;
     g_ents[g_nents].pos_off = poff;
+    g_ents[g_nents].fmt = fmt;
     g_ents[g_nents].x = x;
     g_ents[g_nents].y = y;
     g_ents[g_nents].z = z;
@@ -367,36 +388,6 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
 
     if (!actors) return 0;
     if (!mem_read(&g_tgt, arr_data, actors, n * 8)) { free(actors); return 0; }
-
-    static const int pref[] = {
-        0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x1F8,
-        0x200, 0x208, 0x210,
-        0x1A0, 0x1A8, 0x1B0, 0x1B8, 0x1C0, 0x1C8,
-        0x100, 0x108, 0x110, 0x118, 0x120, 0x128,
-        0x130, 0x138, 0x140, 0x148, 0x150, 0x158,
-        0x160, 0x168, 0x170, 0x178, 0x180, 0x188, 0x190, 0x198,
-        0x220, 0x228, 0x230, 0x238, 0x240, 0x248,
-        0x250, 0x258, 0x260, 0x268, 0x270, 0x278,
-        0x280, 0x288, 0x290, 0x298, 0x2A0, 0x2A8,
-        0x2B0, 0x2B8, 0x2C0, 0x2C8, 0x2D0, 0x2D8,
-        0x2E0, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308,
-        0x310, 0x318, 0x320, 0x328, 0x330, 0x338,
-        0x340, 0x348, 0x350, 0x358, 0x360, 0x368,
-        0x370, 0x378, 0x380, 0x388, 0x390, 0x398,
-        0x3A0, 0x3A8, 0x3B0, 0x3B8, 0x3C0, 0x3C8,
-        0x3D0, 0x3D8, 0x3E0, 0x3E8, 0x3F0, 0x3F8,
-        0x400, 0x408, 0x410, 0x418, 0x420, 0x428,
-        0x430, 0x438, 0x440, 0x448, 0x450, 0x458,
-        0x460, 0x468, 0x470, 0x478, 0x480, 0x488,
-        0x490, 0x498, 0x4A0, 0x4A8, 0x4B0, 0x4B8,
-        0x4C0, 0x4C8, 0x4D0, 0x4D8, 0x4E0, 0x4E8,
-        0x4F0, 0x4F8, 0x500, 0x508, 0x510, 0x518,
-        0x520, 0x528, 0x530, 0x538, 0x540, 0x548,
-        0x550, 0x558, 0x560, 0x568, 0x570, 0x578,
-        0x580, 0x588, 0x590, 0x598, 0x5A0, 0x5A8,
-        0x5B0, 0x5B8, 0x5C0, 0x5C8, 0x5D0, 0x5D8,
-    };
-    static const int npref = sizeof(pref) / sizeof(pref[0]);
 
     for (uint32_t i = 0; i < n && g_nents < MAX_ENTS; i++) {
         if (!ptr_ok(actors[i])) continue;
@@ -418,15 +409,19 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
                 if (g_pawn_addr != actors[i]) {
                     g_pawn_addr = actors[i];
                     g_pawn_ctrl_off = co;
-                    fprintf(stderr, "[pawn] found actor 0x%llx Controller==PC at +0x%X\n",
-                            (unsigned long long)actors[i], co);
+                    g_pawn_vt = vt;
+                    fprintf(stderr, "[pawn] found actor 0x%llx Controller==PC at +0x%X vt_rva=0x%llx\n",
+                            (unsigned long long)actors[i], co,
+                            (unsigned long long)(vt - g_tgt.module_base));
                 }
                 break;
             }
         }
 
-        /* actor-level position scan — full range (catches ReplicatedMovement etc.) */
-        for (int poff = 0x100; poff + 24 <= ABUF_SZ; poff += 8) {
+        bool actor_got = false;
+
+        /* --- DOUBLE position scan in actor buffer --- */
+        for (int poff = 0x100; poff + 24 <= ABUF_SZ && !actor_got; poff += 8) {
             if (looks_like_string(abuf, poff, ABUF_SZ)) continue;
             double x, y, z;
             memcpy(&x, abuf + poff, 8);
@@ -434,18 +429,41 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
             memcpy(&z, abuf + poff + 16, 8);
             if (!valid_pos(x, y, z)) continue;
             int before = g_nents;
-            add_entity(actors[i], actors[i], (uint16_t)poff, x, y, z, actor_is_pawn);
-            if (g_nents > before) { found++; break; }
+            add_entity(actors[i], actors[i], (uint16_t)poff, x, y, z, actor_is_pawn, POS_DOUBLE);
+            if (g_nents > before) { found++; actor_got = true; }
         }
 
-        /* sub-object position scan */
+        /* --- FLOAT position scan in actor buffer --- */
+        for (int poff = 0x100; poff + 12 <= ABUF_SZ && !actor_got; poff += 4) {
+            if (looks_like_string(abuf, poff, ABUF_SZ)) continue;
+            float fx, fy, fz;
+            memcpy(&fx, abuf + poff, 4);
+            memcpy(&fy, abuf + poff + 4, 4);
+            memcpy(&fz, abuf + poff + 8, 4);
+            if (!valid_pos_f(fx, fy, fz)) continue;
+            int before = g_nents;
+            add_entity(actors[i], actors[i], (uint16_t)poff,
+                       (double)fx, (double)fy, (double)fz,
+                       actor_is_pawn, POS_FLOAT);
+            if (g_nents > before) { found++; actor_got = true; }
+        }
+
+        /* skip sub-object scan if we already have this actor */
+        if (actor_got) continue;
+        {
+            bool already = false;
+            for (int j = 0; j < g_nents; j++)
+                if (g_ents[j].actor == actors[i]) { already = true; break; }
+            if (already) continue;
+        }
+
+        /* --- sub-object scan --- */
         int subs_hit = 0;
         for (int soff = 0x28; soff + 8 <= ABUF_SZ &&
              subs_hit < MAX_SUBS_PER_ACTOR && g_nents < MAX_ENTS; soff += 8) {
             uint64_t sub;
             memcpy(&sub, abuf + soff, 8);
-            if (!ptr_ok(sub) || sub == actors[i])
-                continue;
+            if (!ptr_ok(sub) || sub == actors[i]) continue;
 
             bool dup = false;
             for (int j = 0; j < g_nents; j++) {
@@ -457,22 +475,37 @@ static int collect_ents(uint64_t arr_data, uint32_t cnt)
             if (!mem_read(&g_tgt, sub, sbuf, SBUF_SZ)) continue;
 
             bool got = false;
-            for (int pi = 0; pi < npref && !got; pi++) {
-                int poff = pref[pi];
-                if (poff + 24 > SBUF_SZ) continue;
+
+            /* sub: DOUBLE scan (prioritized offsets then full range) */
+            for (int poff = 0x100; poff + 24 <= SBUF_SZ && !got; poff += 8) {
                 if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
                 double x, y, z;
                 memcpy(&x, sbuf + poff, 8);
                 memcpy(&y, sbuf + poff + 8, 8);
                 memcpy(&z, sbuf + poff + 16, 8);
                 if (!valid_pos(x, y, z)) continue;
-                add_entity(sub, actors[i], (uint16_t)poff, x, y, z, actor_is_pawn);
+                add_entity(sub, actors[i], (uint16_t)poff, x, y, z,
+                           actor_is_pawn, POS_DOUBLE);
                 found++;
                 subs_hit++;
                 got = true;
             }
 
-            (void)got;
+            /* sub: FLOAT scan */
+            for (int poff = 0x100; poff + 12 <= SBUF_SZ && !got; poff += 4) {
+                if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
+                float fx, fy, fz;
+                memcpy(&fx, sbuf + poff, 4);
+                memcpy(&fy, sbuf + poff + 4, 4);
+                memcpy(&fz, sbuf + poff + 8, 4);
+                if (!valid_pos_f(fx, fy, fz)) continue;
+                add_entity(sub, actors[i], (uint16_t)poff,
+                           (double)fx, (double)fy, (double)fz,
+                           actor_is_pawn, POS_FLOAT);
+                found++;
+                subs_hit++;
+                got = true;
+            }
         }
     }
 
@@ -588,7 +621,202 @@ static int follow_cells(tarr_t *pl_arr, uint64_t dom_vt)
     return cells;
 }
 
-/* probe_camera removed in v11 — camera rotation from touch input */
+/* ---- targeted pawn position probe ---- */
+
+static bool probe_pawn_pos(void)
+{
+    if (!g_pawn_addr) return false;
+
+    uint8_t abuf[ABUF_SZ];
+    if (!mem_read(&g_tgt, g_pawn_addr, abuf, ABUF_SZ)) return false;
+
+    fprintf(stderr, "[probe] scanning pawn 0x%llx for position...\n",
+            (unsigned long long)g_pawn_addr);
+
+    /* ---- try doubles in actor buffer ---- */
+    int dcand = 0;
+    for (int poff = 0x100; poff + 24 <= ABUF_SZ; poff += 8) {
+        if (looks_like_string(abuf, poff, ABUF_SZ)) continue;
+        double x, y, z;
+        memcpy(&x, abuf + poff, 8);
+        memcpy(&y, abuf + poff + 8, 8);
+        memcpy(&z, abuf + poff + 16, 8);
+        if (!valid_pos(x, y, z)) continue;
+        dcand++;
+        if (dcand <= 5)
+            fprintf(stderr, "[probe] actor DOUBLE +0x%X = (%.1f, %.1f, %.1f)\n",
+                    poff, x, y, z);
+    }
+
+    /* ---- try floats in actor buffer ---- */
+    int fcand = 0;
+    for (int poff = 0x100; poff + 12 <= ABUF_SZ; poff += 4) {
+        if (looks_like_string(abuf, poff, ABUF_SZ)) continue;
+        float fx, fy, fz;
+        memcpy(&fx, abuf + poff, 4);
+        memcpy(&fy, abuf + poff + 4, 4);
+        memcpy(&fz, abuf + poff + 8, 4);
+        if (!valid_pos_f(fx, fy, fz)) continue;
+        fcand++;
+        if (fcand <= 5)
+            fprintf(stderr, "[probe] actor FLOAT  +0x%X = (%.1f, %.1f, %.1f)\n",
+                    poff, (double)fx, (double)fy, (double)fz);
+    }
+
+    fprintf(stderr, "[probe] actor: %d double candidates, %d float candidates\n",
+            dcand, fcand);
+
+    /* ---- scan sub-objects in pawn ---- */
+    int sub_dcand = 0, sub_fcand = 0;
+    for (int soff = 0x28; soff + 8 <= ABUF_SZ; soff += 8) {
+        uint64_t sub;
+        memcpy(&sub, abuf + soff, 8);
+        if (!ptr_ok(sub) || sub == g_pawn_addr) continue;
+
+        uint64_t svt;
+        if (!mem_read(&g_tgt, sub, &svt, 8)) continue;
+        if (!mem_in_module(&g_tgt, svt)) continue;
+
+        uint8_t sbuf[SBUF_SZ];
+        if (!mem_read(&g_tgt, sub, sbuf, SBUF_SZ)) continue;
+
+        /* doubles in sub */
+        for (int poff = 0x100; poff + 24 <= SBUF_SZ; poff += 8) {
+            if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
+            double x, y, z;
+            memcpy(&x, sbuf + poff, 8);
+            memcpy(&y, sbuf + poff + 8, 8);
+            memcpy(&z, sbuf + poff + 16, 8);
+            if (!valid_pos(x, y, z)) continue;
+            sub_dcand++;
+            if (sub_dcand <= 5)
+                fprintf(stderr, "[probe] sub 0x%llx+0x%X DOUBLE = (%.1f, %.1f, %.1f) [actor+0x%X]\n",
+                        (unsigned long long)sub, poff, x, y, z, soff);
+        }
+
+        /* floats in sub */
+        for (int poff = 0x100; poff + 12 <= SBUF_SZ; poff += 4) {
+            if (looks_like_string(sbuf, poff, SBUF_SZ)) continue;
+            float fx, fy, fz;
+            memcpy(&fx, sbuf + poff, 4);
+            memcpy(&fy, sbuf + poff + 4, 4);
+            memcpy(&fz, sbuf + poff + 8, 4);
+            if (!valid_pos_f(fx, fy, fz)) continue;
+            sub_fcand++;
+            if (sub_fcand <= 5)
+                fprintf(stderr, "[probe] sub 0x%llx+0x%X FLOAT  = (%.1f, %.1f, %.1f) [actor+0x%X]\n",
+                        (unsigned long long)sub, poff,
+                        (double)fx, (double)fy, (double)fz, soff);
+        }
+    }
+
+    fprintf(stderr, "[probe] sub-objects: %d double, %d float candidates\n",
+            sub_dcand, sub_fcand);
+
+    /* ---- differential check: read twice with delay ---- */
+    fprintf(stderr, "[probe] waiting 500ms for differential check...\n");
+    usleep(500000);
+
+    uint8_t abuf2[ABUF_SZ];
+    if (!mem_read(&g_tgt, g_pawn_addr, abuf2, ABUF_SZ)) return false;
+
+    /* check doubles in actor */
+    for (int poff = 0x100; poff + 24 <= ABUF_SZ; poff += 8) {
+        double x1, y1, z1, x2, y2, z2;
+        memcpy(&x1, abuf + poff, 8);
+        memcpy(&y1, abuf + poff + 8, 8);
+        memcpy(&z1, abuf + poff + 16, 8);
+        memcpy(&x2, abuf2 + poff, 8);
+        memcpy(&y2, abuf2 + poff + 8, 8);
+        memcpy(&z2, abuf2 + poff + 16, 8);
+        if (!valid_pos(x1, y1, z1) || !valid_pos(x2, y2, z2)) continue;
+        double dx = fabs(x2 - x1), dy = fabs(y2 - y1), dz = fabs(z2 - z1);
+        if (dx + dy + dz > 0.1 && dx + dy + dz < 50000.0) {
+            fprintf(stderr, "[probe] LIVE DOUBLE actor+0x%X: (%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f) delta=%.1f\n",
+                    poff, x1, y1, z1, x2, y2, z2, dx+dy+dz);
+        }
+    }
+
+    /* check floats in actor */
+    for (int poff = 0x100; poff + 12 <= ABUF_SZ; poff += 4) {
+        float fx1, fy1, fz1, fx2, fy2, fz2;
+        memcpy(&fx1, abuf + poff, 4);
+        memcpy(&fy1, abuf + poff + 4, 4);
+        memcpy(&fz1, abuf + poff + 8, 4);
+        memcpy(&fx2, abuf2 + poff, 4);
+        memcpy(&fy2, abuf2 + poff + 4, 4);
+        memcpy(&fz2, abuf2 + poff + 8, 4);
+        if (!valid_pos_f(fx1, fy1, fz1) || !valid_pos_f(fx2, fy2, fz2)) continue;
+        double dx = fabs(fx2 - fx1), dy = fabs(fy2 - fy1), dz = fabs(fz2 - fz1);
+        if (dx + dy + dz > 0.1 && dx + dy + dz < 50000.0) {
+            fprintf(stderr, "[probe] LIVE FLOAT  actor+0x%X: (%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f) delta=%.1f\n",
+                    poff, (double)fx1, (double)fy1, (double)fz1,
+                    (double)fx2, (double)fy2, (double)fz2, dx+dy+dz);
+        }
+    }
+
+    /* check sub-objects differential */
+    for (int soff = 0x28; soff + 8 <= ABUF_SZ; soff += 8) {
+        uint64_t sub;
+        memcpy(&sub, abuf2 + soff, 8);
+        if (!ptr_ok(sub) || sub == g_pawn_addr) continue;
+
+        uint64_t svt;
+        if (!mem_read(&g_tgt, sub, &svt, 8)) continue;
+        if (!mem_in_module(&g_tgt, svt)) continue;
+
+        uint8_t sb1[SBUF_SZ], sb2[SBUF_SZ];
+        /* sb1 = data from before the delay (re-read the sub too for consistency) */
+        /* actually we need to re-read since we didn't save them; use sb2 as "now" */
+        if (!mem_read(&g_tgt, sub, sb2, SBUF_SZ)) continue;
+
+        /* wait a little more for sub diff */
+        usleep(100000);
+        uint8_t sb3[SBUF_SZ];
+        if (!mem_read(&g_tgt, sub, sb3, SBUF_SZ)) continue;
+
+        /* check doubles */
+        for (int poff = 0x100; poff + 24 <= SBUF_SZ; poff += 8) {
+            double x1, y1, z1, x2, y2, z2;
+            memcpy(&x1, sb2 + poff, 8);
+            memcpy(&y1, sb2 + poff + 8, 8);
+            memcpy(&z1, sb2 + poff + 16, 8);
+            memcpy(&x2, sb3 + poff, 8);
+            memcpy(&y2, sb3 + poff + 8, 8);
+            memcpy(&z2, sb3 + poff + 16, 8);
+            if (!valid_pos(x1, y1, z1) || !valid_pos(x2, y2, z2)) continue;
+            double dx = fabs(x2 - x1), dy = fabs(y2 - y1), dz = fabs(z2 - z1);
+            if (dx + dy + dz > 0.1 && dx + dy + dz < 50000.0) {
+                fprintf(stderr, "[probe] LIVE sub DOUBLE 0x%llx+0x%X: delta=%.1f\n",
+                        (unsigned long long)sub, poff, dx+dy+dz);
+            }
+        }
+
+        /* check floats */
+        for (int poff = 0x100; poff + 12 <= SBUF_SZ; poff += 4) {
+            float fx1, fy1, fz1, fx2, fy2, fz2;
+            memcpy(&fx1, sb2 + poff, 4);
+            memcpy(&fy1, sb2 + poff + 4, 4);
+            memcpy(&fz1, sb2 + poff + 8, 4);
+            memcpy(&fx2, sb3 + poff, 4);
+            memcpy(&fy2, sb3 + poff + 4, 4);
+            memcpy(&fz2, sb3 + poff + 8, 4);
+            if (!valid_pos_f(fx1, fy1, fz1) || !valid_pos_f(fx2, fy2, fz2)) continue;
+            double dx = fabs(fx2 - fx1), dy = fabs(fy2 - fy1), dz = fabs(fz2 - fz1);
+            if (dx + dy + dz > 0.1 && dx + dy + dz < 50000.0) {
+                fprintf(stderr, "[probe] LIVE sub FLOAT  0x%llx+0x%X: delta=%.1f\n",
+                        (unsigned long long)sub, poff, dx+dy+dz);
+            }
+        }
+    }
+
+    /* check if pawn entity is in list now */
+    int lc = 0;
+    for (int i = 0; i < g_nents; i++) if (g_ents[i].is_local) lc++;
+    fprintf(stderr, "[probe] pawn entities in list: %d\n", lc);
+
+    return lc > 0;
+}
 
 /* ---- per-frame camera read ---- */
 
@@ -609,7 +837,7 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
 
     int best = -1;
 
-    /* priority 1: local player pawn (found via Controller==PC scan) */
+    /* priority 1: local player pawn */
     for (int i = 0; i < g_nents; i++) {
         if (g_ents[i].is_local && g_ents[i].fail <= FAIL_LIMIT) {
             best = i;
@@ -617,7 +845,7 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
         }
     }
 
-    /* priority 2: existing camera lock (NEVER switch — no teleporting) */
+    /* priority 2: existing camera lock */
     if (best < 0 && g_cam_sub) {
         for (int i = 0; i < g_nents; i++) {
             if (g_ents[i].sub == g_cam_sub && g_ents[i].fail <= FAIL_LIMIT) {
@@ -627,7 +855,7 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
         }
     }
 
-    /* priority 3: first entity with movement */
+    /* priority 3: entity with most movement */
     if (best < 0) {
         double best_cum = -1;
         for (int i = 0; i < g_nents; i++) {
@@ -679,10 +907,26 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
         if (e->fail > FAIL_LIMIT) continue;
 
         double pos[3];
-        if (!mem_read(&g_tgt, e->sub + e->pos_off, pos, 24) ||
-            !valid_pos(pos[0], pos[1], pos[2])) {
-            e->fail++;
-            continue;
+
+        if (e->fmt == POS_FLOAT) {
+            float fp[3];
+            if (!mem_read(&g_tgt, e->sub + e->pos_off, fp, 12)) {
+                e->fail++;
+                continue;
+            }
+            if (!valid_pos_f(fp[0], fp[1], fp[2])) {
+                e->fail++;
+                continue;
+            }
+            pos[0] = (double)fp[0];
+            pos[1] = (double)fp[1];
+            pos[2] = (double)fp[2];
+        } else {
+            if (!mem_read(&g_tgt, e->sub + e->pos_off, pos, 24) ||
+                !valid_pos(pos[0], pos[1], pos[2])) {
+                e->fail++;
+                continue;
+            }
         }
         e->fail = 0;
 
@@ -824,9 +1068,10 @@ static void run_loop(void)
                     const char *tag = "";
                     if (g_ents[di].is_local) tag = " <PAWN>";
                     else if (g_ents[di].sub == g_cam_sub) tag = " <CAM>";
-                    fprintf(stderr, "  e%d: (%.0f,%.0f,%.0f) d=%.0f mov=%d cum=%.0f fail=%d%s\n",
+                    fprintf(stderr, "  e%d: (%.0f,%.0f,%.0f) d=%.0f mov=%d cum=%.0f fail=%d fmt=%c%s\n",
                             di, g_ents[di].x, g_ents[di].y, g_ents[di].z,
                             dd, g_ents[di].moved, g_ents[di].cum_move, g_ents[di].fail,
+                            g_ents[di].fmt == POS_FLOAT ? 'F' : 'D',
                             tag);
                 }
             }
@@ -838,100 +1083,19 @@ static void run_loop(void)
         }
 
         if (frame > 0 && frame % STATS_FRAMES == 0) {
-            int alive = 0, movers = 0;
+            int alive = 0, movers = 0, flt = 0, dbl = 0;
             for (int i = 0; i < g_nents; i++) {
                 if (g_ents[i].fail <= FAIL_LIMIT) alive++;
                 if (g_ents[i].moved) movers++;
+                if (g_ents[i].fmt == POS_FLOAT) flt++; else dbl++;
             }
-            fprintf(stderr, "[f%d] ent=%d alive=%d mov=%d drawn=%d cam=%s tev=%d",
+            fprintf(stderr, "[f%d] ent=%d alive=%d mov=%d drawn=%d cam=%s flt=%d dbl=%d",
                     frame, g_nents, alive, movers, movers_shown,
-                    cam_ok ? "ok" : "NO", touch_events());
+                    cam_ok ? "ok" : "NO", flt, dbl);
             if (cam_ok)
                 fprintf(stderr, " rot=(%.1f,%.1f) fov=%.0f",
                         cam_rot.pitch, cam_rot.yaw, fov);
             fprintf(stderr, "\n");
-        }
-
-        /* memory diff check — detect live-updating entities */
-        if (frame > 0 && frame % DIFF_INTERVAL == 0) {
-            g_diff_checks++;
-            int de = g_nents < DIFF_ENTS ? g_nents : DIFF_ENTS;
-            for (int di = 0; di < de; di++) {
-                uint8_t abuf[DIFF_BUF], sbuf[DIFF_BUF];
-                memset(abuf, 0, DIFF_BUF);
-                memset(sbuf, 0, DIFF_BUF);
-                bool aok = mem_read(&g_tgt, g_ents[di].actor, abuf, DIFF_BUF);
-                bool sok = mem_read(&g_tgt, g_ents[di].sub, sbuf, DIFF_BUF);
-
-                if (g_diff_has_prev[di] &&
-                    g_diff_actor[di] == g_ents[di].actor &&
-                    g_diff_sub[di] == g_ents[di].sub) {
-                    int achg = 0, schg = 0;
-                    if (aok) for (int b = 0; b < DIFF_BUF; b++)
-                        if (abuf[b] != g_diff_abuf[di][b]) achg++;
-                    if (sok) for (int b = 0; b < DIFF_BUF; b++)
-                        if (sbuf[b] != g_diff_sbuf[di][b]) schg++;
-
-                    if (achg > 0 || schg > 0) {
-                        g_diff_live[di]++;
-                        if (g_diff_live[di] <= 3) {
-                            fprintf(stderr, "[diff f%d] e%d LIVE: act_chg=%d sub_chg=%d\n",
-                                    frame, di, achg, schg);
-                            /* print first 3 changed 8-byte offsets in actor */
-                            if (achg > 0 && aok) {
-                                int pr = 0;
-                                for (int b = 0; b < DIFF_BUF - 7 && pr < 3; b += 8) {
-                                    bool d = false;
-                                    for (int j = 0; j < 8; j++)
-                                        if (abuf[b+j] != g_diff_abuf[di][b+j]) { d = true; break; }
-                                    if (d) {
-                                        double dv; uint64_t hv;
-                                        memcpy(&dv, abuf + b, 8);
-                                        memcpy(&hv, abuf + b, 8);
-                                        fprintf(stderr, "  act[0x%03X]=0x%llx (%.1f)\n",
-                                                b, (unsigned long long)hv, dv);
-                                        pr++;
-                                    }
-                                }
-                            }
-                            /* print first 3 changed 8-byte offsets in sub */
-                            if (schg > 0 && sok) {
-                                int pr = 0;
-                                for (int b = 0; b < DIFF_BUF - 7 && pr < 3; b += 8) {
-                                    bool d = false;
-                                    for (int j = 0; j < 8; j++)
-                                        if (sbuf[b+j] != g_diff_sbuf[di][b+j]) { d = true; break; }
-                                    if (d) {
-                                        double dv; uint64_t hv;
-                                        memcpy(&dv, sbuf + b, 8);
-                                        memcpy(&hv, sbuf + b, 8);
-                                        fprintf(stderr, "  sub[0x%03X]=0x%llx (%.1f)\n",
-                                                b, (unsigned long long)hv, dv);
-                                        pr++;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (aok) memcpy(g_diff_abuf[di], abuf, DIFF_BUF);
-                if (sok) memcpy(g_diff_sbuf[di], sbuf, DIFF_BUF);
-                g_diff_actor[di] = g_ents[di].actor;
-                g_diff_sub[di] = g_ents[di].sub;
-                g_diff_has_prev[di] = true;
-            }
-
-            /* summary after 20 checks (~500 frames) */
-            if (g_diff_checks == 20) {
-                fprintf(stderr, "[diff summary] %d checks:\n", g_diff_checks);
-                for (int di = 0; di < de; di++) {
-                    fprintf(stderr, "  e%d: live=%d/20 act=0x%llx sub=0x%llx\n",
-                            di, g_diff_live[di],
-                            (unsigned long long)g_ents[di].actor,
-                            (unsigned long long)g_ents[di].sub);
-                }
-            }
         }
 
         /* periodic re-discovery */
@@ -975,8 +1139,6 @@ static void run_loop(void)
                     fprintf(stderr, "[rediscover] new=%d merged=%d\n",
                             new_n, g_nents);
                 }
-                /* reset diff tracker after entity list changed */
-                memset(g_diff_has_prev, 0, sizeof(g_diff_has_prev));
             }
             last_disc = now;
         }
@@ -998,7 +1160,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v15 — diff scanner + vtable census ===\n");
+    fprintf(stderr, "=== ojbsd v16 — float scan + pawn probe ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -1038,6 +1200,8 @@ int main(int argc, char **argv)
                 (unsigned long long)g_pcm, g_fov);
 
         g_nents = 0;
+        g_pawn_addr = 0;
+        g_pawn_vt = 0;
         tarr_t pl_arr;
         uint64_t pl = find_pl(&pl_arr);
         if (!pl) {
@@ -1046,7 +1210,7 @@ int main(int argc, char **argv)
             continue;
         }
 
-        fprintf(stderr, "  scansione ampia entita...\n");
+        fprintf(stderr, "  scansione ampia entita (double+float)...\n");
         int from_pl = collect_ents(pl_arr.data, pl_arr.cnt);
         fprintf(stderr, "  PL: cnt=%u div=%d ent=%d\n", pl_arr.cnt, pl_arr.div, from_pl);
 
@@ -1058,7 +1222,7 @@ int main(int argc, char **argv)
         }
         fprintf(stderr, "  celle=%d | entita totali=%d\n", cells, g_nents);
 
-        /* vtable census — count actors per class in PL */
+        /* vtable census */
         {
             uint32_t cn = pl_arr.cnt > 500 ? 500 : pl_arr.cnt;
             uint64_t *ca = calloc(cn, 8);
@@ -1080,34 +1244,48 @@ int main(int argc, char **argv)
                     for (int v = 0; v < nu; v++)
                         if (uvc[v] > 0 && (bi < 0 || uvc[v] > uvc[bi])) bi = v;
                     if (bi < 0) break;
-                    fprintf(stderr, "    #%d: rva=0x%llx cnt=%d\n",
-                            r, (unsigned long long)(uvt[bi] - g_tgt.module_base), uvc[bi]);
+                    const char *tag = "";
+                    if (g_pawn_vt && uvt[bi] == g_pawn_vt) tag = " <-- PAWN CLASS";
+                    fprintf(stderr, "    #%d: rva=0x%llx cnt=%d%s\n",
+                            r, (unsigned long long)(uvt[bi] - g_tgt.module_base), uvc[bi], tag);
                     uvc[bi] = 0;
                 }
             }
             free(ca);
         }
 
-        /* entity detail logging — vtable + addresses + offsets */
+        /* entity detail logging */
+        {
+            int flt = 0, dbl = 0;
+            for (int i = 0; i < g_nents; i++) {
+                if (g_ents[i].fmt == POS_FLOAT) flt++; else dbl++;
+            }
+            fprintf(stderr, "  entity formats: %d float, %d double\n", flt, dbl);
+        }
         fprintf(stderr, "  entity details:\n");
         for (int ei = 0; ei < g_nents && ei < 10; ei++) {
             uint64_t vt = 0;
             mem_read(&g_tgt, g_ents[ei].actor, &vt, 8);
-            fprintf(stderr, "    e%d: vt=rva+0x%llx act=0x%llx sub=0x%llx off=0x%X pos=(%.0f,%.0f,%.0f)%s\n",
+            fprintf(stderr, "    e%d: vt=rva+0x%llx act=0x%llx sub=0x%llx off=0x%X fmt=%c pos=(%.0f,%.0f,%.0f)%s\n",
                     ei, (unsigned long long)(vt - g_tgt.module_base),
                     (unsigned long long)g_ents[ei].actor,
                     (unsigned long long)g_ents[ei].sub,
                     g_ents[ei].pos_off,
+                    g_ents[ei].fmt == POS_FLOAT ? 'F' : 'D',
                     g_ents[ei].x, g_ents[ei].y, g_ents[ei].z,
                     g_ents[ei].is_local ? " <LOCAL>" : "");
         }
 
         if (g_pawn_addr) {
-            fprintf(stderr, "  PAWN trovato! actor=0x%llx ctrl_off=+0x%X\n",
-                    (unsigned long long)g_pawn_addr, g_pawn_ctrl_off);
+            fprintf(stderr, "  PAWN trovato! actor=0x%llx ctrl_off=+0x%X vt_rva=0x%llx\n",
+                    (unsigned long long)g_pawn_addr, g_pawn_ctrl_off,
+                    (unsigned long long)(g_pawn_vt ? g_pawn_vt - g_tgt.module_base : 0));
             int lc = 0;
             for (int li = 0; li < g_nents; li++) if (g_ents[li].is_local) lc++;
             fprintf(stderr, "  entita local=%d\n", lc);
+
+            /* targeted pawn probe */
+            probe_pawn_pos();
         } else {
             fprintf(stderr, "  pawn NON trovato (Controller!=PC in %d attori)\n", g_nents);
         }
