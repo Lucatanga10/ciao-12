@@ -1,9 +1,7 @@
 /*
- * ojbsd v26 — position via RootComponent chain + pawn vtable filter.
- *             Discovers position offsets by scanning local pawn for
- *             RootComponent pointer containing Fortnite-scale coords.
- *             Filters full actor array by pawn vtable.
- *             PCM camera scan extended to 0x4000.
+ * ojbsd v27 — PL selector fix + enhanced pawn position discovery.
+ *             PL: composite score (div * log2(cnt)) restores large arrays.
+ *             Pawn: scans for doubles AND floats, 1-hop and 2-hop chains.
  *             Scan results go to /data/local/tmp/ojbs/scan.log
  *
  * Build (aarch64 static, runs as root via su on Android):
@@ -119,6 +117,7 @@ static uint64_t g_pawn_addr;   /* local pawn address */
 static int      g_rc_off;      /* actor → RootComponent pointer offset */
 static int      g_pos_off;     /* RootComponent → position doubles offset */
 static bool     g_pos_chain_ok;/* true if rc_off + pos_off discovered */
+static bool     g_pos_is_float;/* true if position is 3 floats, false if 3 doubles */
 
 static ent_t g_ents[MAX_ENTS];
 static int   g_nents;
@@ -450,10 +449,14 @@ static void discover_pawn(void)
     logboth("  pawn: %d candidati UObject in PC\n", nc);
 
     /* for each pawn candidate, scan its buffer for RootComponent:
-       a pointer to an object whose buffer contains Fortnite-scale position doubles */
+       a pointer to an object whose buffer contains Fortnite-scale position
+       — doubles (UE5 large world) OR floats (UE5 mobile / older builds).
+       Also try two-hop: pawn→ptr→ptr2→position. */
     int best_ci = -1;
     int best_rc = 0, best_pos = 0;
     double best_mag = 0;
+    bool best_is_float = false;
+    int best_hops = 0;
 
     for (int ci = 0; ci < nc; ci++) {
         uint8_t abuf[0x800];
@@ -465,33 +468,101 @@ static void discover_pawn(void)
             if (!ptr_ok(rcptr)) continue;
             if (rcptr == cands[ci].addr || rcptr == g_pc || rcptr == g_pcm) continue;
 
-            uint8_t rcbuf[0x400];
+            uint8_t rcbuf[0x800];
             if (!mem_read(&g_tgt, rcptr, rcbuf, sizeof(rcbuf))) continue;
 
-            /* scan RootComponent for 3 consecutive doubles: Fortnite-scale position */
-            for (int poff = 0x80; poff + 24 <= 0x400; poff += 8) {
+            /* 1-hop: scan RC buffer for doubles */
+            for (int poff = 0x80; poff + 24 <= 0x800; poff += 8) {
                 double x, y, z;
                 memcpy(&x, rcbuf + poff, 8);
                 memcpy(&y, rcbuf + poff + 8, 8);
                 memcpy(&z, rcbuf + poff + 16, 8);
                 if (!isfinite(x) || !isfinite(y) || !isfinite(z)) continue;
                 double mag = sqrt(x*x + y*y + z*z);
-                /* Fortnite coordinates: typical pos magnitude 10000-500000 */
                 if (mag < 1000.0 || mag > 5e6) continue;
                 if ((fabs(x) > 100) + (fabs(y) > 100) + (fabs(z) > 100) < 2) continue;
 
-                logboth("    PC+0x%X → pawn 0x%llx vt=rva+0x%llx: RC@+0x%X → 0x%llx pos@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
-                        cands[ci].off, (unsigned long long)cands[ci].addr,
-                        (unsigned long long)(cands[ci].vt - g_tgt.module_base),
-                        rcoff, (unsigned long long)rcptr, poff, x, y, z, mag);
-
+                logboth("    PC+0x%X → pawn: RC@+0x%X → 0x%llx pos_d@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
+                        cands[ci].off, rcoff, (unsigned long long)rcptr, poff, x, y, z, mag);
                 if (mag > best_mag) {
-                    best_ci  = ci;
-                    best_rc  = rcoff;
-                    best_pos = poff;
-                    best_mag = mag;
+                    best_ci = ci; best_rc = rcoff; best_pos = poff;
+                    best_mag = mag; best_is_float = false; best_hops = 1;
                 }
                 break;
+            }
+
+            /* 1-hop: scan RC buffer for floats */
+            for (int poff = 0x80; poff + 12 <= 0x800; poff += 4) {
+                float fx, fy, fz;
+                memcpy(&fx, rcbuf + poff, 4);
+                memcpy(&fy, rcbuf + poff + 4, 4);
+                memcpy(&fz, rcbuf + poff + 8, 4);
+                if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz)) continue;
+                double mag = sqrt((double)fx*fx + (double)fy*fy + (double)fz*fz);
+                if (mag < 1000.0 || mag > 5e6) continue;
+                if ((fabsf(fx) > 100) + (fabsf(fy) > 100) + (fabsf(fz) > 100) < 2) continue;
+
+                logboth("    PC+0x%X → pawn: RC@+0x%X → 0x%llx pos_f@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
+                        cands[ci].off, rcoff, (unsigned long long)rcptr, poff,
+                        (double)fx, (double)fy, (double)fz, mag);
+                if (mag > best_mag) {
+                    best_ci = ci; best_rc = rcoff; best_pos = poff;
+                    best_mag = mag; best_is_float = true; best_hops = 1;
+                }
+                break;
+            }
+
+            /* 2-hop: scan RC buffer for pointers, follow to transform struct */
+            if (best_ci < 0) {
+                for (int hop2 = 0x80; hop2 + 8 <= 0x400; hop2 += 8) {
+                    uint64_t p2;
+                    memcpy(&p2, rcbuf + hop2, 8);
+                    if (!ptr_ok(p2)) continue;
+                    if (p2 == rcptr || p2 == cands[ci].addr || p2 == g_pc) continue;
+
+                    uint8_t h2buf[0x400];
+                    if (!mem_read(&g_tgt, p2, h2buf, sizeof(h2buf))) continue;
+
+                    for (int poff = 0; poff + 24 <= 0x400; poff += 8) {
+                        double x, y, z;
+                        memcpy(&x, h2buf + poff, 8);
+                        memcpy(&y, h2buf + poff + 8, 8);
+                        memcpy(&z, h2buf + poff + 16, 8);
+                        if (!isfinite(x) || !isfinite(y) || !isfinite(z)) continue;
+                        double mag = sqrt(x*x + y*y + z*z);
+                        if (mag < 1000.0 || mag > 5e6) continue;
+                        if ((fabs(x) > 100) + (fabs(y) > 100) + (fabs(z) > 100) < 2) continue;
+
+                        logboth("    PC+0x%X → pawn: RC@+0x%X → hop2@+0x%X → 0x%llx pos_d@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
+                                cands[ci].off, rcoff, hop2, (unsigned long long)p2, poff, x, y, z, mag);
+                        if (mag > best_mag) {
+                            best_ci = ci; best_rc = rcoff; best_pos = poff;
+                            best_mag = mag; best_is_float = false; best_hops = 2;
+                        }
+                        break;
+                    }
+                    if (best_hops == 2) continue;
+
+                    for (int poff = 0; poff + 12 <= 0x400; poff += 4) {
+                        float fx, fy, fz;
+                        memcpy(&fx, h2buf + poff, 4);
+                        memcpy(&fy, h2buf + poff + 4, 4);
+                        memcpy(&fz, h2buf + poff + 8, 4);
+                        if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz)) continue;
+                        double mag = sqrt((double)fx*fx + (double)fy*fy + (double)fz*fz);
+                        if (mag < 1000.0 || mag > 5e6) continue;
+                        if ((fabsf(fx) > 100) + (fabsf(fy) > 100) + (fabsf(fz) > 100) < 2) continue;
+
+                        logboth("    PC+0x%X → pawn: RC@+0x%X → hop2@+0x%X → 0x%llx pos_f@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
+                                cands[ci].off, rcoff, hop2, (unsigned long long)p2, poff,
+                                (double)fx, (double)fy, (double)fz, mag);
+                        if (mag > best_mag) {
+                            best_ci = ci; best_rc = rcoff; best_pos = poff;
+                            best_mag = mag; best_is_float = true; best_hops = 2;
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
@@ -507,7 +578,7 @@ static void discover_pawn(void)
                     cands[0].off, (unsigned long long)cands[0].addr,
                     (unsigned long long)(g_pawn_vt - g_tgt.module_base));
 
-            /* dump raw doubles from first candidate for diagnostics */
+            /* dump raw doubles and floats from first candidate for diagnostics */
             uint8_t abuf[0x400];
             if (mem_read(&g_tgt, g_pawn_addr, abuf, sizeof(abuf))) {
                 logboth("  pawn raw doubles scan:\n");
@@ -520,14 +591,27 @@ static void discover_pawn(void)
                     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) continue;
                     double m = sqrt(x*x + y*y + z*z);
                     if (m < 0.001 || m > 1e15) continue;
-                    logboth("    pawn+0x%X: (%.1f,%.1f,%.1f) mag=%.1f\n", off, x, y, z, m);
+                    logboth("    pawn+0x%X: d(%.1f,%.1f,%.1f) mag=%.1f\n", off, x, y, z, m);
+                    shown++;
+                }
+                logboth("  pawn raw floats scan:\n");
+                shown = 0;
+                for (int off = 0x80; off + 12 <= 0x400 && shown < 15; off += 4) {
+                    float fx, fy, fz;
+                    memcpy(&fx, abuf + off, 4);
+                    memcpy(&fy, abuf + off + 4, 4);
+                    memcpy(&fz, abuf + off + 8, 4);
+                    if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz)) continue;
+                    double m = sqrt((double)fx*fx + (double)fy*fy + (double)fz*fz);
+                    if (m < 0.001 || m > 1e15) continue;
+                    logboth("    pawn+0x%X: f(%.1f,%.1f,%.1f) mag=%.1f\n", off, (double)fx, (double)fy, (double)fz, m);
                     shown++;
                 }
             }
 
-            /* dump pointer targets from pawn for RootComponent search */
+            /* dump pointer targets from pawn — doubles and floats */
             if (mem_read(&g_tgt, g_pawn_addr, abuf, sizeof(abuf))) {
-                logboth("  pawn ptr-follow scan (looking for large coords in targets):\n");
+                logboth("  pawn ptr-follow scan (doubles+floats in targets):\n");
                 int shown2 = 0;
                 for (int off = 0x80; off + 8 <= 0x400 && shown2 < 20; off += 8) {
                     uint64_t ptr;
@@ -546,8 +630,23 @@ static void discover_pawn(void)
                         if (!isfinite(x) || !isfinite(y) || !isfinite(z)) continue;
                         double m = sqrt(x*x + y*y + z*z);
                         if (m < 50.0 || m > 1e10) continue;
-                        logboth("    pawn+0x%X → 0x%llx: target+0x%X (%.1f,%.1f,%.1f) mag=%.1f\n",
+                        logboth("    pawn+0x%X → 0x%llx: target+0x%X d(%.1f,%.1f,%.1f) mag=%.1f\n",
                                 off, (unsigned long long)ptr, poff, x, y, z, m);
+                        shown2++;
+                        break;
+                    }
+
+                    for (int poff = 0x80; poff + 12 <= 0x800; poff += 4) {
+                        float fx, fy, fz;
+                        memcpy(&fx, tbuf + poff, 4);
+                        memcpy(&fy, tbuf + poff + 4, 4);
+                        memcpy(&fz, tbuf + poff + 8, 4);
+                        if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz)) continue;
+                        double m = sqrt((double)fx*fx + (double)fy*fy + (double)fz*fz);
+                        if (m < 1000.0 || m > 5e6) continue;
+                        if ((fabsf(fx) > 100) + (fabsf(fy) > 100) + (fabsf(fz) > 100) < 2) continue;
+                        logboth("    pawn+0x%X → 0x%llx: target+0x%X f(%.1f,%.1f,%.1f) mag=%.1f **FORTNITE**\n",
+                                off, (unsigned long long)ptr, poff, (double)fx, (double)fy, (double)fz, m);
                         shown2++;
                         break;
                     }
@@ -562,12 +661,13 @@ static void discover_pawn(void)
     g_rc_off    = best_rc;
     g_pos_off   = best_pos;
     g_pos_chain_ok = true;
+    g_pos_is_float = best_is_float;
 
     logboth("  PAWN trovato: PC+0x%X → 0x%llx vt=rva+0x%llx\n",
             cands[best_ci].off, (unsigned long long)g_pawn_addr,
             (unsigned long long)(g_pawn_vt - g_tgt.module_base));
-    logboth("  Position chain: actor+0x%X → RootComponent, RC+0x%X → position\n",
-            g_rc_off, g_pos_off);
+    logboth("  Position chain: actor+0x%X → RC, RC+0x%X → %s position (%d-hop)\n",
+            g_rc_off, g_pos_off, best_is_float ? "float" : "double", best_hops);
 
     /* mark matching entities as local */
     for (int i = 0; i < g_nents; i++) {
@@ -589,12 +689,22 @@ static bool read_pos_rc(uint64_t actor, double *x, double *y, double *z)
     if (!g_pos_chain_ok) return false;
     uint64_t rcptr;
     if (!rptr(actor + g_rc_off, &rcptr)) return false;
-    double pos[3];
-    if (!mem_read(&g_tgt, rcptr + g_pos_off, pos, 24)) return false;
-    if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) return false;
-    double m = sqrt(pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2]);
-    if (m < 100.0 || m > 5e6) return false;
-    *x = pos[0]; *y = pos[1]; *z = pos[2];
+
+    if (g_pos_is_float) {
+        float fp[3];
+        if (!mem_read(&g_tgt, rcptr + g_pos_off, fp, 12)) return false;
+        if (!isfinite(fp[0]) || !isfinite(fp[1]) || !isfinite(fp[2])) return false;
+        double m = sqrt((double)fp[0]*fp[0] + (double)fp[1]*fp[1] + (double)fp[2]*fp[2]);
+        if (m < 100.0 || m > 5e6) return false;
+        *x = (double)fp[0]; *y = (double)fp[1]; *z = (double)fp[2];
+    } else {
+        double pos[3];
+        if (!mem_read(&g_tgt, rcptr + g_pos_off, pos, 24)) return false;
+        if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) return false;
+        double m = sqrt(pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2]);
+        if (m < 100.0 || m > 5e6) return false;
+        *x = pos[0]; *y = pos[1]; *z = pos[2];
+    }
     return true;
 }
 
@@ -921,7 +1031,7 @@ static uint64_t find_pl(tarr_t *best)
     uint8_t wb[0x1000];
     if (!mem_read(&g_tgt, g_world, wb, sizeof(wb))) return 0;
 
-    struct { uint64_t addr; uint32_t wo; int div; uint8_t buf[0x800]; } pls[30];
+    struct { uint64_t addr; uint32_t wo; int div; int cnt; uint8_t buf[0x800]; } pls[30];
     int npl = 0;
     int n_ptr = 0;
 
@@ -958,15 +1068,22 @@ static uint64_t find_pl(tarr_t *best)
         pls[npl].addr = cand;
         pls[npl].wo = wo;
         pls[npl].div = bdiv;
+        pls[npl].cnt = bcnt;
         memcpy(pls[npl].buf, lb, sizeof(lb));
         npl++;
     }
 
     logboth("  PL scan: %d ptr in world, %d candidati unici\n", n_ptr, npl);
 
+    /* pick PL: composite score = div * log2(cnt).
+       A large array (19130, div=7, score=100) beats a small one (108, div=8, score=54). */
     int bp = -1;
-    for (int i = 0; i < npl; i++)
-        if (pls[i].div > 0 && (bp < 0 || pls[i].div > pls[bp].div)) bp = i;
+    double bp_score = 0;
+    for (int i = 0; i < npl; i++) {
+        if (pls[i].div <= 0) continue;
+        double sc = (double)pls[i].div * log2(pls[i].cnt > 1 ? (double)pls[i].cnt : 2.0);
+        if (bp < 0 || sc > bp_score) { bp = i; bp_score = sc; }
+    }
     if (bp < 0) {
         logboth("  PL: nessun candidato con div>0\n");
         return 0;
@@ -1699,7 +1816,7 @@ int main(int argc, char **argv)
     else
         fprintf(stderr, "!!! log file non apribile, solo stderr\n");
 
-    logboth("=== ojbsd v26 — RC position chain + pawn vtable ===\n");
+    logboth("=== ojbsd v27 — PL fix + float/2-hop pawn scan ===\n");
     logboth("Apri Fortnite e entra in partita!\n");
     logboth("Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
