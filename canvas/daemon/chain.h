@@ -19,6 +19,10 @@
 typedef struct {
     mem_target target;
     const ue_offsets *off;
+    uint64_t guobj_objects;
+    int guobj_item_size;
+    bool guobj_direct;
+    bool guobj_available;
 } chain_ctx;
 
 typedef struct {
@@ -119,5 +123,71 @@ int chain_collect_actors_all_levels(const chain_ctx *ctx, uint64_t world,
  */
 bool chain_scan_camera_offset(const chain_ctx *ctx, uint64_t pcm,
                               uint32_t *out_cache_offset);
+
+/*
+ * Raccoglie attori da un TArray arbitrario (non da un ULevel).
+ * tarray_addr punta al primo campo del TArray (data, num, max).
+ */
+int chain_collect_actors_from_tarray(const chain_ctx *ctx,
+                                     uint64_t tarray_addr,
+                                     uint64_t skip_actor,
+                                     vec3 camera_position,
+                                     double max_distance,
+                                     chain_actor *out, int capacity);
+
+/*
+ * Cerca FTransform in un RootComponent scandendo per Scale3D = (1.0, 1.0, 1.0).
+ * scan_limit byte letti dal componente; massimo 0xC00.
+ * Torna true e scrive l'offset della Translation dentro il RC, piu' la posizione
+ * letta come validazione. is_float true se il match era su float, non double.
+ */
+bool chain_find_ftransform_in_rc(const chain_ctx *ctx, uint64_t rc_addr,
+                                 uint32_t scan_limit,
+                                 uint32_t *out_translation_off,
+                                 bool *out_is_float,
+                                 vec3 *out_pos);
+
+bool chain_find_guobjectarray(const chain_ctx *ctx,
+                              uint64_t gworld_rva,
+                              uint64_t *out_objects_addr,
+                              int *out_item_size);
+
+bool chain_resolve_fobjectptr(const chain_ctx *ctx,
+                              uint64_t guobj_objects,
+                              int guobj_item_size,
+                              uint64_t handle,
+                              uint64_t *out_ptr,
+                              bool direct);
+
+int chain_collect_via_guobj(const chain_ctx *ctx,
+                            uint64_t world,
+                            uint64_t guobj_objects,
+                            int guobj_item_size,
+                            uint32_t rc_off,
+                            uint32_t loc_off,
+                            bool loc_float,
+                            uint64_t skip_actor,
+                            vec3 camera_position,
+                            double max_distance,
+                            chain_actor *out, int capacity,
+                            bool direct);
+
+/*
+ * Raccoglie player via PlayerArray (GS+0x138) scandendo ogni PlayerState
+ * per puntatori raw al pawn. Non dipende da GUObjectArray.
+ * Validazione stretta: solo ComponentToWorld e RelativeLocation.
+ */
+int chain_collect_via_playerarray(const chain_ctx *ctx,
+                                  uint64_t world,
+                                  uint64_t skip_actor,
+                                  vec3 camera_position,
+                                  double max_distance,
+                                  chain_actor *out, int capacity);
+
+/*
+ * Imposta l'offset per leggere la posizione direttamente dal PlayerState,
+ * senza passare dal pawn. Scoperto dal diff-scan nella diagnostica.
+ */
+void chain_set_ps_direct_offset(uint32_t off, bool is_float);
 
 #endif /* OJBS_CHAIN_H */

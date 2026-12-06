@@ -77,6 +77,7 @@ typedef struct {
     bool has_fmvi_location;
     bool has_fmvi_rotation;
     bool has_fmvi_fov;
+    bool fmvi_location_is_float;
 
     /* ULevel
      * Actors non e' una UPROPERTY su UE5: nel dump cade dentro

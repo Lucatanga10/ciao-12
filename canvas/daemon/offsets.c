@@ -52,20 +52,25 @@ static const ue_offsets g_default = {
     .has_apc_player_camera_manager = true,
     .has_apc_player_state = false,
 
-    /* [field offset | Frida probe 2026-11-25 | verified live]
-     * PCM+0x1580=CamLoc(3d), PCM+0x1598=CamRot(3d), PCM+0x15B0=FOV(f32)=79.49
-     * Zero nella lobby, popolato in partita. */
-    .apcm_camera_cache_private = 0x1580,
+    /* [field offset | SDK dump 43.11-CL60803671 | confirmed: PCM+0x15A0]
+     * FCameraCacheEntry: layout non standard — FOV confermato a cache+0x10
+     * (PCM+0x15B0 = 79.5 dal Frida probe).
+     * Layout derivato: FOV a +0x10 dentro il cache entry, non a +0x30. */
+    .apcm_camera_cache_private = 0x15A0,
     .apcm_pov_in_cache_entry = 0x0,
     .has_apcm_camera_cache_private = true,
     .has_apcm_pov_in_cache_entry = true,
 
-    .fmvi_location = 0x0,
-    .fmvi_rotation = 0x18,
-    .fmvi_fov = 0x30,
+    /* [layout | derivato da FOV confermato a cache+0x10]
+     * FOV=0x10 e' l'unico offset confermato dentro il cache entry.
+     * Location e Rotation sono ipotesi — scanner camera corregge a runtime. */
+    .fmvi_location = 0x20,
+    .fmvi_rotation = 0x38,
+    .fmvi_fov = 0x10,
     .has_fmvi_location = true,
     .has_fmvi_rotation = true,
     .has_fmvi_fov = true,
+    .fmvi_location_is_float = false,
 
     /* [field offset | Frida probe 2026-11-25 | verified live]
      * Level+0xe0->TArray actors, confermato: 280 attori in lobby */
@@ -74,15 +79,15 @@ static const ue_offsets g_default = {
     .has_ulevel_actors = true,
     .has_ulevel_owning_world = false,
 
-    /* [field offset | HYPOTHESIS | non verificato: lobby non popola posizioni]
-     * SDK dump 43.10 dice 0x1B0, community Windows dice 0x130.
-     * Fallback auto-scan a runtime prova entrambi + range 0x100-0x220. */
+    /* [field offset | SDK dump 43.10-CL60118918 + 43.11-CL60803671 | confirmed]
+     * AActor::RootComponent = USceneComponent* a 0x1B0, size 0x8.
+     * Confermato dal dump AActor completo. Stabile tra 43.10 e 43.11. */
     .aactor_root_component = 0x1B0,
     .has_aactor_root_component = true,
 
-    /* [field offset | HYPOTHESIS | non verificato: lobby non popola posizioni]
-     * SDK dump 43.10 dice 0x140 (double), community Windows dice 0x11C (float).
-     * Fallback auto-scan a runtime prova entrambi i tipi. */
+    /* [field offset | SDK dump 43.11-CL60803671 | confirmed]
+     * USceneComponent::RelativeLocation = FVector a 0x140 (3 double, UE5 LWC).
+     * USceneComponent::RelativeRotation = FRotator a 0x158 (3 double). */
     .uscene_relative_location = 0x140,
     .uscene_relative_rotation = 0x158,
     .has_uscene_relative_location = true,
