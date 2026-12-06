@@ -1,7 +1,7 @@
 /*
- * ojbsd v23 — new-season offsets from flex scanner + FOV runtime scan.
- *             GWorld RVA 0x15806870, chain 0x110/0x200/0x18/0x280.
- *             FOV scanned at runtime if hardcoded offset fails.
+ * ojbsd v24 — PL search widened + diagnostic logging.
+ *             GWorld found by scanner every run.
+ *             PL search: world+0x80..0x1000, TArray cnt>=3, div>=1.
  *             Scan results go to /data/local/tmp/ojbs/scan.log
  *
  * Build (aarch64 static, runs as root via su on Android):
@@ -571,37 +571,43 @@ typedef struct { uint64_t data; uint32_t cnt; int div; int off; } tarr_t;
 
 static uint64_t find_pl(tarr_t *best)
 {
-    uint8_t wb[0x800];
+    uint8_t wb[0x1000];
     if (!mem_read(&g_tgt, g_world, wb, sizeof(wb))) return 0;
 
-    struct { uint64_t addr; uint32_t wo; int div; uint8_t buf[0x600]; } pls[20];
+    struct { uint64_t addr; uint32_t wo; int div; uint8_t buf[0x800]; } pls[30];
     int npl = 0;
+    int n_ptr = 0;
 
-    for (uint32_t wo = 0x100; wo <= 0x600 && npl < 20; wo += 8) {
+    for (uint32_t wo = 0x80; wo + 8 <= 0x1000 && npl < 30; wo += 8) {
         uint64_t cand;
         memcpy(&cand, wb + wo, 8);
         if (!ptr_ok(cand)) continue;
+        if (cand >= g_tgt.module_base && cand < g_tgt.module_end) continue;
+        n_ptr++;
         bool dup = false;
         for (int i = 0; i < npl; i++) if (pls[i].addr == cand) { dup = true; break; }
         if (dup) continue;
-        uint8_t lb[0x600];
+        uint8_t lb[0x800];
         if (!mem_read(&g_tgt, cand, lb, sizeof(lb))) continue;
 
-        int bdiv = 0;
-        for (int ao = 0; ao + 16 <= 0x600; ao += 8) {
+        int bdiv = 0, bcnt = 0, boff = 0;
+        for (int ao = 0; ao + 16 <= 0x800; ao += 8) {
             uint64_t dp; uint32_t cnt2, cap;
             memcpy(&dp, lb + ao, 8);
             memcpy(&cnt2, lb + ao + 8, 4);
             memcpy(&cap, lb + ao + 12, 4);
-            if (!ptr_ok(dp) || cnt2 < 10 || cnt2 > 50000 || cap < cnt2 || cap > 100000) continue;
+            if (!ptr_ok(dp) || cnt2 < 3 || cnt2 > 80000 || cap < cnt2 || cap > 200000) continue;
             uint64_t el[3];
             if (!mem_read(&g_tgt, dp, el, 24)) continue;
             int v = 0;
             for (int j = 0; j < 3; j++) if (ptr_ok(el[j])) v++;
             if (v < 2) continue;
             int d = score_div(dp, cnt2);
-            if (d > bdiv) bdiv = d;
+            if (d > bdiv) { bdiv = d; bcnt = (int)cnt2; boff = ao; }
         }
+        if (bdiv > 0)
+            logboth("  PL cand: world+0x%X → 0x%llx best_div=%d best_cnt=%d arr_off=0x%X\n",
+                    wo, (unsigned long long)cand, bdiv, bcnt, boff);
         pls[npl].addr = cand;
         pls[npl].wo = wo;
         pls[npl].div = bdiv;
@@ -609,37 +615,53 @@ static uint64_t find_pl(tarr_t *best)
         npl++;
     }
 
+    logboth("  PL scan: %d ptr in world, %d candidati unici\n", n_ptr, npl);
+
     int bp = -1;
     for (int i = 0; i < npl; i++)
-        if (bp < 0 || pls[i].div > pls[bp].div) bp = i;
-    if (bp < 0) return 0;
+        if (pls[i].div > 0 && (bp < 0 || pls[i].div > pls[bp].div)) bp = i;
+    if (bp < 0) {
+        logboth("  PL: nessun candidato con div>0\n");
+        return 0;
+    }
+
+    logboth("  PL scelto: world+0x%X → 0x%llx div=%d\n",
+            pls[bp].wo, (unsigned long long)pls[bp].addr, pls[bp].div);
 
     uint8_t *lb = pls[bp].buf;
-    tarr_t arrs[30];
+    tarr_t arrs[40];
     int narr = 0;
 
-    for (int ao = 0; ao + 16 <= 0x600 && narr < 30; ao += 8) {
+    for (int ao = 0; ao + 16 <= 0x800 && narr < 40; ao += 8) {
         uint64_t dp; uint32_t cnt2, cap;
         memcpy(&dp, lb + ao, 8);
         memcpy(&cnt2, lb + ao + 8, 4);
         memcpy(&cap, lb + ao + 12, 4);
-        if (!ptr_ok(dp) || cnt2 < 10 || cnt2 > 50000 || cap < cnt2 || cap > 100000) continue;
+        if (!ptr_ok(dp) || cnt2 < 3 || cnt2 > 80000 || cap < cnt2 || cap > 200000) continue;
         uint64_t el[5];
         if (!mem_read(&g_tgt, dp, el, 40)) continue;
         int v = 0;
         for (int j = 0; j < 5; j++) if (ptr_ok(el[j])) v++;
-        if (v < 3) continue;
+        if (v < 2) continue;
         int d = score_div(dp, cnt2);
+        if (d >= 1)
+            logboth("    TArray off=0x%X cnt=%u div=%d\n", ao, cnt2, d);
         arrs[narr++] = (tarr_t){dp, cnt2, d, ao};
     }
 
     int bi = -1;
     for (int i = 0; i < narr; i++)
-        if (bi < 0 || arrs[i].div > arrs[bi].div ||
-            (arrs[i].div == arrs[bi].div && arrs[i].cnt > arrs[bi].cnt))
+        if (arrs[i].div >= 1 &&
+            (bi < 0 || arrs[i].div > arrs[bi].div ||
+            (arrs[i].div == arrs[bi].div && arrs[i].cnt > arrs[bi].cnt)))
             bi = i;
 
-    if (bi < 0 || arrs[bi].div < 2) return 0;
+    if (bi < 0) {
+        logboth("  PL: nessun TArray con div>=1\n");
+        return 0;
+    }
+    logboth("  PL TArray scelto: off=0x%X cnt=%u div=%d\n",
+            arrs[bi].off, arrs[bi].cnt, arrs[bi].div);
     *best = arrs[bi];
     return pls[bp].addr;
 }
@@ -1302,7 +1324,7 @@ int main(int argc, char **argv)
     else
         fprintf(stderr, "!!! log file non apribile, solo stderr\n");
 
-    logboth("=== ojbsd v23 — new offsets + FOV scan ===\n");
+    logboth("=== ojbsd v24 — PL fix + diagnostica ===\n");
     logboth("Apri Fortnite e entra in partita!\n");
     logboth("Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
