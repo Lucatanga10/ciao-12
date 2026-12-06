@@ -1,6 +1,7 @@
 /*
- * ojbsd v20 — auto-scanner: finds new GWorld after game updates.
- *             Falls back to brute-force module scan when hardcoded RVA fails.
+ * ojbsd v22 — flex scanner + file log.
+ *             Scan results go to /data/local/tmp/ojbs/scan.log
+ *             so Termux overflow can't eat them.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -17,6 +18,7 @@
 
 #include <dirent.h>
 #include <math.h>
+#include <stdarg.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,6 +92,21 @@ typedef struct {
 static volatile sig_atomic_t g_run = 1;
 
 static mem_target g_tgt;
+
+#define LOGPATH "/data/local/tmp/ojbs/scan.log"
+static FILE *g_logf;
+
+static void logboth(const char *fmt, ...) __attribute__((format(printf,1,2)));
+static void logboth(const char *fmt, ...)
+{
+    va_list a, b;
+    va_start(a, fmt);
+    va_copy(b, a);
+    vfprintf(stderr, fmt, a);
+    if (g_logf) { vfprintf(g_logf, fmt, b); fflush(g_logf); }
+    va_end(a);
+    va_end(b);
+}
 
 static uint64_t g_world, g_pc, g_pcm, g_lp;
 static double   g_fov;
@@ -267,33 +284,33 @@ static void dump_maps(void)
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/maps", (int)g_tgt.pid);
     FILE *f = fopen(path, "r");
-    if (!f) { fprintf(stderr, "  maps: non leggibile\n"); return; }
+    if (!f) { logboth("  maps: non leggibile\n"); return; }
 
     char line[512];
-    int total = 0, unreal = 0;
-    fprintf(stderr, "\n  --- maps (libUnreal/Fortnite) ---\n");
+    int total = 0, so_lines = 0;
+    logboth("\n  --- maps (.so only) ---\n");
     while (fgets(line, sizeof(line), f)) {
         total++;
-        if (strstr(line, "Unreal") || strstr(line, "fortnite") || strstr(line, "Fortnite")) {
-            fprintf(stderr, "  %s", line);
-            unreal++;
+        if (strstr(line, ".so")) {
+            logboth("  %s", line);
+            so_lines++;
         }
     }
     fclose(f);
-    fprintf(stderr, "  --- %d regioni totali, %d rilevanti ---\n\n", total, unreal);
+    logboth("  --- %d regioni totali, %d .so ---\n\n", total, so_lines);
 }
 
 static void diag_reads(void)
 {
     uint64_t mod_size = g_tgt.module_end - g_tgt.module_base;
     uint64_t steps[] = {0, mod_size/4, mod_size/2, mod_size*3/4, mod_size - 0x1000};
-    fprintf(stderr, "  test lettura modulo:\n");
+    logboth("  test lettura modulo:\n");
     for (int i = 0; i < 5; i++) {
         if (steps[i] >= mod_size) continue;
         uint64_t addr = g_tgt.module_base + steps[i];
         uint64_t val = 0;
         bool ok = mem_read(&g_tgt, addr, &val, 8);
-        fprintf(stderr, "    RVA 0x%llx: %s\n",
+        logboth("    RVA 0x%llx: %s\n",
                 (unsigned long long)steps[i], ok ? "OK" : "FAIL");
     }
 }
@@ -302,7 +319,7 @@ static bool scan_exact(void)
 {
     uint64_t mod_size = g_tgt.module_end - g_tgt.module_base;
 
-    fprintf(stderr, "\n=== SCAN esatto (modulo intero, %llu MB) ===\n",
+    logboth("\n=== SCAN esatto (modulo intero, %llu MB) ===\n",
             (unsigned long long)(mod_size / (1024*1024)));
 
     uint8_t *chunk = malloc(SCAN_CHUNK);
@@ -355,20 +372,21 @@ static bool scan_exact(void)
             float fov;
             mem_read(&g_tgt, pcm + OFF_FOV, &fov, 4);
             uint64_t rva = (addr + off) - g_tgt.module_base;
-            fprintf(stderr, "\n  >>> EXACT HIT RVA=0x%llx FOV=%.1f <<<\n", (unsigned long long)rva, fov);
+            logboth("\n  >>> EXACT HIT RVA=0x%llx FOV=%.1f <<<\n", (unsigned long long)rva, fov);
             g_world = val; g_lp = lp0; g_pc = pc; g_pcm = pcm;
             g_fov = (fov > 50 && fov < 150) ? (double)fov : 80.0;
             found = true;
         }
 
         chunks_done++;
-        if (chunks_done % 8 == 0)
+        if (chunks_done % 8 == 0) {
             fprintf(stderr, "\r  exact... %d/%d (%d%%)  heap=%d uobj=%d gi=%d  ",
                     chunks_done, total_chunks, 100*chunks_done/total_chunks, n_heap, n_uobj, n_gi);
+        }
     }
 
     free(chunk);
-    fprintf(stderr, "\n  exact done: heap=%d uobj=%d gi_match=%d found=%d\n", n_heap, n_uobj, n_gi, found);
+    logboth("\n  exact done: heap=%d uobj=%d gi_match=%d found=%d\n", n_heap, n_uobj, n_gi, found);
     return found;
 }
 
@@ -378,8 +396,8 @@ static bool scan_flex(void)
 {
     uint64_t mod_size = g_tgt.module_end - g_tgt.module_base;
 
-    fprintf(stderr, "\n=== SCAN flessibile ===\n");
-    fprintf(stderr, "  fase 1: raccolta UObject dal modulo...\n");
+    logboth("\n=== SCAN flessibile ===\n");
+    logboth("  fase 1: raccolta UObject dal modulo...\n");
 
     uint8_t *chunk = malloc(SCAN_CHUNK);
     uint64_t *cands = malloc(MAX_CANDS * 8);
@@ -416,8 +434,8 @@ static bool scan_flex(void)
                     chunks_done, total_chunks, ncands);
     }
 
-    fprintf(stderr, "\n  fase 1 completa: %d UObject candidati\n", ncands);
-    fprintf(stderr, "  fase 2: chain flessibile su ogni candidato...\n");
+    logboth("\n  fase 1 completa: %d UObject candidati\n", ncands);
+    logboth("  fase 2: chain flessibile su ogni candidato...\n");
 
     bool found = false;
     int tested = 0;
@@ -490,15 +508,16 @@ static bool scan_flex(void)
                             memcpy(&fov, pcmbuf + fov_off, 4);
                             if (fov < 60.0f || fov > 100.0f) continue;
 
-                            fprintf(stderr, "\n\n=== FLEX HIT ===\n");
-                            fprintf(stderr, "  GW RVA = 0x%llx\n", (unsigned long long)cand_rvas[ci]);
-                            fprintf(stderr, "  GI_OFF=0x%X  LP_OFF=0x%X  PC_OFF=0x%X  PCM_OFF=0x%X  FOV_OFF=0x%X\n",
+                            logboth("\n\n========== FLEX HIT ==========\n");
+                            logboth("  GW RVA = 0x%llx\n", (unsigned long long)cand_rvas[ci]);
+                            logboth("  GI_OFF=0x%X  LP_OFF=0x%X  PC_OFF=0x%X  PCM_OFF=0x%X  FOV_OFF=0x%X\n",
                                     gi_off, lp_off, pc_off, pcm_off, fov_off);
-                            fprintf(stderr, "  FOV=%.1f\n", fov);
-                            fprintf(stderr, "  GW=0x%llx GI=0x%llx LP0=0x%llx PC=0x%llx PCM=0x%llx\n",
+                            logboth("  FOV=%.1f\n", fov);
+                            logboth("  GW=0x%llx GI=0x%llx LP0=0x%llx PC=0x%llx PCM=0x%llx\n",
                                     (unsigned long long)gw, (unsigned long long)gi,
                                     (unsigned long long)lp0, (unsigned long long)pc,
                                     (unsigned long long)pcm);
+                            logboth("==============================\n");
 
                             g_world = gw; g_lp = lp0; g_pc = pc; g_pcm = pcm;
                             g_fov = (double)fov;
@@ -512,7 +531,7 @@ static bool scan_flex(void)
     }
 
     free(chunk); free(cands); free(cand_rvas);
-    fprintf(stderr, "\n  flex done: tested=%d found=%d\n", tested, found);
+    logboth("\n  flex done: tested=%d found=%d\n", tested, found);
     return found;
 }
 
@@ -1248,9 +1267,15 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v21 — flex scanner ===\n");
-    fprintf(stderr, "Apri Fortnite e entra in partita!\n");
-    fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
+    g_logf = fopen(LOGPATH, "w");
+    if (g_logf)
+        fprintf(stderr, "=== log -> %s ===\n", LOGPATH);
+    else
+        fprintf(stderr, "!!! log file non apribile, solo stderr\n");
+
+    logboth("=== ojbsd v22 — flex scanner + file log ===\n");
+    logboth("Apri Fortnite e entra in partita!\n");
+    logboth("Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
         fprintf(stderr, "\r  %d...  ", s);
         fflush(stderr);
@@ -1259,59 +1284,63 @@ int main(int argc, char **argv)
     fprintf(stderr, "\r  VIA!    \n\n");
 
     while (g_run) {
-        fprintf(stderr, "\ncerco Fortnite...\n");
+        logboth("\ncerco Fortnite...\n");
         pid_t pid = find_pid();
         if (!pid) {
-            fprintf(stderr, "  non trovato, riprovo tra 3s\n");
+            logboth("  non trovato, riprovo tra 3s\n");
             sleep(3);
             continue;
         }
-        fprintf(stderr, "  PID %d\n", pid);
+        logboth("  PID %d\n", pid);
 
         if (!mem_find_module(pid, MODULE, &g_tgt)) {
-            fprintf(stderr, "  modulo non trovato\n");
+            logboth("  modulo non trovato\n");
             sleep(3);
             continue;
         }
-        fprintf(stderr, "  base=0x%llx end=0x%llx\n",
+        logboth("  base=0x%llx end=0x%llx size=0x%llx (%llu MB)\n",
                 (unsigned long long)g_tgt.module_base,
-                (unsigned long long)g_tgt.module_end);
+                (unsigned long long)g_tgt.module_end,
+                (unsigned long long)(g_tgt.module_end - g_tgt.module_base),
+                (unsigned long long)((g_tgt.module_end - g_tgt.module_base) / (1024*1024)));
 
         bool chain_ok = walk_chain();
         if (!chain_ok) {
-            fprintf(stderr, "  chain con RVA hardcoded fallita — lancio scanner...\n");
+            logboth("  chain con RVA hardcoded fallita — lancio scanner...\n");
             chain_ok = scan_gworld();
             if (!chain_ok) {
-                fprintf(stderr, "  scanner fallito (sei in partita?)\n");
+                logboth("  scanner fallito (sei in partita?)\n");
                 sleep(5);
                 continue;
             }
         }
-        fprintf(stderr, "  world=0x%llx pc=0x%llx pcm=0x%llx fov=%.1f\n",
+        logboth("\n========== CHAIN OK ==========\n");
+        logboth("  world=0x%llx pc=0x%llx pcm=0x%llx fov=%.1f\n",
                 (unsigned long long)g_world,
                 (unsigned long long)g_pc,
                 (unsigned long long)g_pcm, g_fov);
+        logboth("==============================\n");
 
         g_nents = 0;
         tarr_t pl_arr;
         uint64_t pl = find_pl(&pl_arr);
         if (!pl) {
-            fprintf(stderr, "  PL non trovato\n");
+            logboth("  PL non trovato\n");
             sleep(5);
             continue;
         }
 
-        fprintf(stderr, "  scansione ampia (tutto) + filtro movimento...\n");
+        logboth("  scansione ampia (tutto) + filtro movimento...\n");
         int from_pl = collect_ents(pl_arr.data, pl_arr.cnt);
-        fprintf(stderr, "  PL: cnt=%u div=%d ent=%d\n", pl_arr.cnt, pl_arr.div, from_pl);
+        logboth("  PL: cnt=%u div=%d ent=%d\n", pl_arr.cnt, pl_arr.div, from_pl);
 
         uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
         int cells = 0;
         if (dom) {
-            fprintf(stderr, "  seguo celle...\n");
+            logboth("  seguo celle...\n");
             cells = follow_cells(&pl_arr, dom);
         }
-        fprintf(stderr, "  celle=%d | entita totali=%d\n", cells, g_nents);
+        logboth("  celle=%d | entita totali=%d\n", cells, g_nents);
 
         /* vtable census */
         {
@@ -1329,7 +1358,7 @@ int main(int argc, char **argv)
                     if (fi >= 0) uvc[fi]++;
                     else if (nu < 50) { uvt[nu] = vt; uvc[nu] = 1; nu++; }
                 }
-                fprintf(stderr, "  vtable census (%d classi in %u attori):\n", nu, cn);
+                logboth("  vtable census (%d classi in %u attori):\n", nu, cn);
                 for (int r = 0; r < 8 && r < nu; r++) {
                     int bi = -1;
                     for (int v = 0; v < nu; v++)
@@ -1337,7 +1366,7 @@ int main(int argc, char **argv)
                     if (bi < 0) break;
                     const char *tag = "";
                     if (is_pawn_vt(uvt[bi])) tag = " <-- PAWN CLASS";
-                    fprintf(stderr, "    #%d: rva=0x%llx cnt=%d%s\n",
+                    logboth("    #%d: rva=0x%llx cnt=%d%s\n",
                             r, (unsigned long long)(uvt[bi] - g_tgt.module_base), uvc[bi], tag);
                     uvc[bi] = 0;
                 }
@@ -1351,13 +1380,13 @@ int main(int argc, char **argv)
             for (int i = 0; i < g_nents; i++) {
                 if (g_ents[i].fmt == POS_FLOAT) flt++; else dbl++;
             }
-            fprintf(stderr, "  entity formats: %d float, %d double\n", flt, dbl);
+            logboth("  entity formats: %d float, %d double\n", flt, dbl);
         }
-        fprintf(stderr, "  entity details:\n");
+        logboth("  entity details:\n");
         for (int ei = 0; ei < g_nents && ei < 10; ei++) {
             uint64_t vt = 0;
             mem_read(&g_tgt, g_ents[ei].actor, &vt, 8);
-            fprintf(stderr, "    e%d: vt=rva+0x%llx act=0x%llx sub=0x%llx off=0x%X fmt=%c pos=(%.0f,%.0f,%.0f)%s\n",
+            logboth("    e%d: vt=rva+0x%llx act=0x%llx sub=0x%llx off=0x%X fmt=%c pos=(%.0f,%.0f,%.0f)%s\n",
                     ei, (unsigned long long)(vt - g_tgt.module_base),
                     (unsigned long long)g_ents[ei].actor,
                     (unsigned long long)g_ents[ei].sub,
@@ -1371,11 +1400,11 @@ int main(int argc, char **argv)
         {
             int lc = 0;
             for (int li = 0; li < g_nents; li++) if (g_ents[li].is_local) lc++;
-            fprintf(stderr, "  local pawn: %s (%d)\n", lc > 0 ? "trovato" : "non trovato", lc);
+            logboth("  local pawn: %s (%d)\n", lc > 0 ? "trovato" : "non trovato", lc);
         }
 
         if (g_nents == 0) {
-            fprintf(stderr, "  nessuna entita\n");
+            logboth("  nessuna entita\n");
             sleep(5);
             continue;
         }
@@ -1388,8 +1417,9 @@ int main(int argc, char **argv)
                 fprintf(stderr, "  !!! touch fallito — boxes non appariranno\n");
         }
 
-        fprintf(stderr, "\n=== LOOP: %d entita | touch %s ===\n",
+        logboth("\n=== LOOP: %d entita | touch %s ===\n",
                 g_nents, g_touch_ok ? "OK" : "NO");
+        logboth("log salvato in: %s\n", LOGPATH);
 
         run_loop();
     }
