@@ -1,9 +1,11 @@
 /*
- * ojbsd v28 — expanded PL scan + count-priority + multi-PL pooling.
- *             PL: world 0x2000, PL buffer 0x1800, TArray scan 0x1800.
- *             Count >= 100 overrides diversity-based selection.
- *             Extra TArrays from non-winning PLs pooled for collection.
- *             Pawn: plausibility scoring (prefer ~50k mag, not largest).
+ * ojbsd v29 — direct pawn camera + movement-verified pawn discovery.
+ *             Camera reads pawn position via RC chain each frame
+ *             instead of locking on a random entity.
+ *             discover_pawn stores top candidates, then verify_pawn_movement
+ *             sleeps 500ms and picks the one that actually moved.
+ *             Pawn address search diagnostic after vtable match fails.
+ *             Pawn position proximity matching to identify local entity.
  *             Scan results go to /data/local/tmp/ojbs/scan.log
  *
  * Build (aarch64 static, runs as root via su on Android):
@@ -120,6 +122,21 @@ static int      g_rc_off;      /* actor → RootComponent pointer offset */
 static int      g_pos_off;     /* RootComponent → position doubles offset */
 static bool     g_pos_chain_ok;/* true if rc_off + pos_off discovered */
 static bool     g_pos_is_float;/* true if position is 3 floats, false if 3 doubles */
+static bool     g_pawn_moves;  /* true if pawn position was verified moving */
+
+#define MAX_PAWN_CANDS 8
+typedef struct {
+    uint64_t addr;
+    uint64_t vt;
+    int      pc_off;
+    int      rc_off;
+    int      pos_off;
+    bool     is_float;
+    int      hops;
+    double   score;
+} pawn_cand_t;
+static pawn_cand_t g_pawn_cands[MAX_PAWN_CANDS];
+static int g_npawn_cands;
 
 static ent_t g_ents[MAX_ENTS];
 static int   g_nents;
@@ -459,6 +476,7 @@ static void discover_pawn(void)
     double best_score = -1e9;
     bool best_is_float = false;
     int best_hops = 0;
+    g_npawn_cands = 0;
 
     for (int ci = 0; ci < nc; ci++) {
         uint8_t abuf[0x800];
@@ -488,6 +506,10 @@ static void discover_pawn(void)
                         cands[ci].off, rcoff, (unsigned long long)rcptr, poff, x, y, z, mag);
                 { double sc = -fabs(log10(mag / 50000.0));
                   if (fabs(x) < 1.0 || fabs(y) < 1.0 || fabs(z) < 1.0) sc -= 2.0;
+                  if (g_npawn_cands < MAX_PAWN_CANDS)
+                    g_pawn_cands[g_npawn_cands++] = (pawn_cand_t){
+                        cands[ci].addr, cands[ci].vt, cands[ci].off,
+                        rcoff, poff, false, 1, sc };
                   if (sc > best_score) {
                     best_ci = ci; best_rc = rcoff; best_pos = poff;
                     best_score = sc; best_is_float = false; best_hops = 1;
@@ -511,6 +533,10 @@ static void discover_pawn(void)
                         (double)fx, (double)fy, (double)fz, mag);
                 { double sc = -fabs(log10(mag / 50000.0));
                   if (fabsf(fx) < 1.0f || fabsf(fy) < 1.0f || fabsf(fz) < 1.0f) sc -= 2.0;
+                  if (g_npawn_cands < MAX_PAWN_CANDS)
+                    g_pawn_cands[g_npawn_cands++] = (pawn_cand_t){
+                        cands[ci].addr, cands[ci].vt, cands[ci].off,
+                        rcoff, poff, true, 1, sc };
                   if (sc > best_score) {
                     best_ci = ci; best_rc = rcoff; best_pos = poff;
                     best_score = sc; best_is_float = true; best_hops = 1;
@@ -543,6 +569,10 @@ static void discover_pawn(void)
                                 cands[ci].off, rcoff, hop2, (unsigned long long)p2, poff, x, y, z, mag);
                         { double sc = -fabs(log10(mag / 50000.0));
                           if (fabs(x) < 1.0 || fabs(y) < 1.0 || fabs(z) < 1.0) sc -= 2.0;
+                          if (g_npawn_cands < MAX_PAWN_CANDS)
+                            g_pawn_cands[g_npawn_cands++] = (pawn_cand_t){
+                                cands[ci].addr, cands[ci].vt, cands[ci].off,
+                                rcoff, poff, false, 2, sc };
                           if (sc > best_score) {
                             best_ci = ci; best_rc = rcoff; best_pos = poff;
                             best_score = sc; best_is_float = false; best_hops = 2;
@@ -566,6 +596,10 @@ static void discover_pawn(void)
                                 (double)fx, (double)fy, (double)fz, mag);
                         { double sc = -fabs(log10(mag / 50000.0));
                           if (fabsf(fx) < 1.0f || fabsf(fy) < 1.0f || fabsf(fz) < 1.0f) sc -= 2.0;
+                          if (g_npawn_cands < MAX_PAWN_CANDS)
+                            g_pawn_cands[g_npawn_cands++] = (pawn_cand_t){
+                                cands[ci].addr, cands[ci].vt, cands[ci].off,
+                                rcoff, poff, true, 2, sc };
                           if (sc > best_score) {
                             best_ci = ci; best_rc = rcoff; best_pos = poff;
                             best_score = sc; best_is_float = true; best_hops = 2;
@@ -678,6 +712,7 @@ static void discover_pawn(void)
             (unsigned long long)(g_pawn_vt - g_tgt.module_base));
     logboth("  Position chain: actor+0x%X → RC, RC+0x%X → %s position (%d-hop)\n",
             g_rc_off, g_pos_off, best_is_float ? "float" : "double", best_hops);
+    logboth("  pawn candidates stored: %d\n", g_npawn_cands);
 
     /* mark matching entities as local */
     for (int i = 0; i < g_nents; i++) {
@@ -685,6 +720,88 @@ static void discover_pawn(void)
             g_ents[i].is_local = true;
             logboth("  local pawn e%d matched by address\n", i);
         }
+    }
+}
+
+/* ---- read position from a specific pawn candidate's RC chain ---- */
+
+static bool read_pawn_cand_pos(int idx, double *x, double *y, double *z)
+{
+    if (idx < 0 || idx >= g_npawn_cands) return false;
+    pawn_cand_t *c = &g_pawn_cands[idx];
+    uint64_t rcptr;
+    if (!rptr(c->addr + c->rc_off, &rcptr)) return false;
+
+    if (c->is_float) {
+        float fp[3];
+        if (!mem_read(&g_tgt, rcptr + c->pos_off, fp, 12)) return false;
+        if (!isfinite(fp[0]) || !isfinite(fp[1]) || !isfinite(fp[2])) return false;
+        *x = (double)fp[0]; *y = (double)fp[1]; *z = (double)fp[2];
+    } else {
+        double pos[3];
+        if (!mem_read(&g_tgt, rcptr + c->pos_off, pos, 24)) return false;
+        if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) return false;
+        *x = pos[0]; *y = pos[1]; *z = pos[2];
+    }
+    return true;
+}
+
+/* ---- movement-verified pawn selection ---- */
+
+static void verify_pawn_movement(void)
+{
+    if (g_npawn_cands == 0) return;
+    g_pawn_moves = false;
+
+    double init[MAX_PAWN_CANDS][3];
+    bool valid[MAX_PAWN_CANDS];
+
+    for (int i = 0; i < g_npawn_cands; i++) {
+        valid[i] = read_pawn_cand_pos(i, &init[i][0], &init[i][1], &init[i][2]);
+        if (valid[i])
+            logboth("  verify[%d]: PC+0x%X RC+0x%X pos=(%.0f,%.0f,%.0f) %s\n",
+                    i, g_pawn_cands[i].pc_off, g_pawn_cands[i].rc_off,
+                    init[i][0], init[i][1], init[i][2],
+                    g_pawn_cands[i].is_float ? "F" : "D");
+    }
+
+    logboth("  verify: sleeping 500ms...\n");
+    usleep(500000);
+
+    int best = -1;
+    double best_delta = 0;
+
+    for (int i = 0; i < g_npawn_cands; i++) {
+        if (!valid[i]) continue;
+        double x, y, z;
+        if (!read_pawn_cand_pos(i, &x, &y, &z)) continue;
+
+        double dx = x - init[i][0], dy = y - init[i][1], dz = z - init[i][2];
+        double delta = sqrt(dx*dx + dy*dy + dz*dz);
+
+        logboth("  verify[%d]: delta=%.1f (%.0f,%.0f,%.0f) → (%.0f,%.0f,%.0f)\n",
+                i, delta, init[i][0], init[i][1], init[i][2], x, y, z);
+
+        if (delta > best_delta) {
+            best_delta = delta;
+            best = i;
+        }
+    }
+
+    if (best >= 0 && best_delta > 1.0) {
+        pawn_cand_t *c = &g_pawn_cands[best];
+        logboth("  PAWN MOVEMENT CONFIRMED: cand[%d] delta=%.1f — switching\n",
+                best, best_delta);
+        g_pawn_addr    = c->addr;
+        g_pawn_vt      = c->vt;
+        g_rc_off       = c->rc_off;
+        g_pos_off      = c->pos_off;
+        g_pos_is_float = c->is_float;
+        g_pos_chain_ok = true;
+        g_pawn_moves   = true;
+    } else {
+        logboth("  pawn: no movement detected (max delta=%.1f) — keeping plausibility pick\n",
+                best_delta);
     }
 }
 
@@ -1519,6 +1636,22 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
     rot->yaw   = yaw;
     rot->roll  = 0.0;
 
+    /* priority 2: direct pawn position via RC chain */
+    if (g_pos_chain_ok && g_pawn_addr) {
+        double px, py, pz;
+        if (read_pos_rc(g_pawn_addr, &px, &py, &pz)) {
+            basis3 b = rot_to_basis(*rot);
+            *pos = vec3_make(
+                px - b.forward.x * 300.0 + b.up.x * 150.0,
+                py - b.forward.y * 300.0 + b.up.y * 150.0,
+                pz - b.forward.z * 300.0 + b.up.z * 150.0
+            );
+            g_cam_frame = frame;
+            return true;
+        }
+    }
+
+    /* priority 3: entity position (best available) */
     int best = -1;
 
     for (int i = 0; i < g_nents; i++) {
@@ -1797,6 +1930,26 @@ static void run_loop(void)
                 fprintf(stderr, " rot=(%.1f,%.1f) fov=%.0f",
                         cam_rot.pitch, cam_rot.yaw, fov);
             fprintf(stderr, "\n");
+
+            if (g_pos_chain_ok && g_pawn_addr) {
+                double px, py, pz;
+                if (read_pos_rc(g_pawn_addr, &px, &py, &pz))
+                    fprintf(stderr, "  pawn=(%.0f,%.0f,%.0f)\n", px, py, pz);
+                else
+                    fprintf(stderr, "  pawn read FAILED\n");
+            }
+
+            if (movers > 0) {
+                int shown = 0;
+                for (int i = 0; i < g_nents && shown < 5; i++) {
+                    if (!g_ents[i].moved) continue;
+                    fprintf(stderr, "  mover e%d: (%.0f,%.0f,%.0f) cum=%.0f%s\n",
+                            i, g_ents[i].x, g_ents[i].y, g_ents[i].z,
+                            g_ents[i].cum_move,
+                            g_ents[i].is_local ? " <LOCAL>" : "");
+                    shown++;
+                }
+            }
         }
 
         /* periodic re-discovery */
@@ -1877,7 +2030,7 @@ int main(int argc, char **argv)
     else
         fprintf(stderr, "!!! log file non apribile, solo stderr\n");
 
-    logboth("=== ojbsd v28 — expanded PL + count-priority + multi-PL ===\n");
+    logboth("=== ojbsd v29 — direct pawn camera + movement verify ===\n");
     logboth("Apri Fortnite e entra in partita!\n");
     logboth("Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -1938,6 +2091,7 @@ int main(int argc, char **argv)
 
         /* discover pawn + position chain BEFORE collecting entities */
         discover_pawn();
+        verify_pawn_movement();
 
         int from_pawns = 0;
         if (g_pos_chain_ok && g_pawn_vt) {
@@ -1947,6 +2101,51 @@ int main(int argc, char **argv)
             for (int ei = 0; ei < g_nextra && from_pawns == 0; ei++) {
                 logboth("  collect_pawns extra[%d] cnt=%u...\n", ei, g_extra_arrs[ei].cnt);
                 from_pawns += collect_pawns(g_extra_arrs[ei].data, g_extra_arrs[ei].cnt);
+            }
+
+            /* diagnostic: search for pawn address in actor arrays */
+            if (from_pawns == 0 && g_pawn_addr) {
+                logboth("  pawn addr search: 0x%llx in arrays...\n",
+                        (unsigned long long)g_pawn_addr);
+                bool found_addr = false;
+                uint32_t sn = pl_arr.cnt > 2000 ? 2000 : pl_arr.cnt;
+                uint64_t *sa = calloc(sn, 8);
+                if (sa && mem_read(&g_tgt, pl_arr.data, sa, sn * 8)) {
+                    for (uint32_t si = 0; si < sn; si++) {
+                        if (sa[si] == g_pawn_addr) {
+                            logboth("    FOUND pawn in primary array at index %u\n", si);
+                            found_addr = true;
+                            uint64_t vt;
+                            if (mem_read(&g_tgt, sa[si], &vt, 8))
+                                logboth("    actual vt=rva+0x%llx vs expected rva+0x%llx\n",
+                                        (unsigned long long)(vt - g_tgt.module_base),
+                                        (unsigned long long)(g_pawn_vt - g_tgt.module_base));
+                            break;
+                        }
+                    }
+                }
+                free(sa);
+                for (int ei = 0; ei < g_nextra && !found_addr; ei++) {
+                    uint32_t en = g_extra_arrs[ei].cnt > 2000 ? 2000 : g_extra_arrs[ei].cnt;
+                    uint64_t *ea = calloc(en, 8);
+                    if (ea && mem_read(&g_tgt, g_extra_arrs[ei].data, ea, en * 8)) {
+                        for (uint32_t si = 0; si < en; si++) {
+                            if (ea[si] == g_pawn_addr) {
+                                logboth("    FOUND pawn in extra[%d] at index %u\n", ei, si);
+                                found_addr = true;
+                                uint64_t vt;
+                                if (mem_read(&g_tgt, ea[si], &vt, 8))
+                                    logboth("    actual vt=rva+0x%llx vs expected rva+0x%llx\n",
+                                            (unsigned long long)(vt - g_tgt.module_base),
+                                            (unsigned long long)(g_pawn_vt - g_tgt.module_base));
+                                break;
+                            }
+                        }
+                    }
+                    free(ea);
+                }
+                if (!found_addr)
+                    logboth("    pawn address NOT in any actor array\n");
             }
         }
 
@@ -2026,6 +2225,28 @@ int main(int argc, char **argv)
                     g_ents[ei].is_local ? " <LOCAL>" : "");
         }
 
+        /* proximity match: find entity near pawn position */
+        if (g_pos_chain_ok && g_pawn_addr && g_nents > 0) {
+            double px, py, pz;
+            if (read_pos_rc(g_pawn_addr, &px, &py, &pz)) {
+                logboth("  pawn live pos: (%.0f,%.0f,%.0f)\n", px, py, pz);
+                double best_d = 500.0;
+                int best_ei = -1;
+                for (int i = 0; i < g_nents; i++) {
+                    double dx = g_ents[i].x - px;
+                    double dy = g_ents[i].y - py;
+                    double dz = g_ents[i].z - pz;
+                    double d = sqrt(dx*dx + dy*dy + dz*dz);
+                    if (d < best_d) { best_d = d; best_ei = i; }
+                }
+                if (best_ei >= 0) {
+                    g_ents[best_ei].is_local = true;
+                    logboth("  local pawn e%d matched by proximity (dist=%.0f)\n",
+                            best_ei, best_d);
+                }
+            }
+        }
+
         {
             int lc = 0;
             for (int li = 0; li < g_nents; li++) if (g_ents[li].is_local) lc++;
@@ -2033,8 +2254,9 @@ int main(int argc, char **argv)
             if (g_pawn_vt)
                 logboth("  pawn vtable: rva=0x%llx\n",
                         (unsigned long long)(g_pawn_vt - g_tgt.module_base));
-            logboth("  pos chain: %s (RC+0x%X pos+0x%X)\n",
-                    g_pos_chain_ok ? "OK" : "NO", g_rc_off, g_pos_off);
+            logboth("  pos chain: %s (RC+0x%X pos+0x%X) moves=%s\n",
+                    g_pos_chain_ok ? "OK" : "NO", g_rc_off, g_pos_off,
+                    g_pawn_moves ? "YES" : "no");
         }
 
         if (g_nents == 0) {
