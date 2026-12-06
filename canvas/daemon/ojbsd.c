@@ -1,7 +1,9 @@
 /*
- * ojbsd v27 — PL selector fix + enhanced pawn position discovery.
- *             PL: composite score (div * log2(cnt)) restores large arrays.
- *             Pawn: scans for doubles AND floats, 1-hop and 2-hop chains.
+ * ojbsd v28 — expanded PL scan + count-priority + multi-PL pooling.
+ *             PL: world 0x2000, PL buffer 0x1800, TArray scan 0x1800.
+ *             Count >= 100 overrides diversity-based selection.
+ *             Extra TArrays from non-winning PLs pooled for collection.
+ *             Pawn: plausibility scoring (prefer ~50k mag, not largest).
  *             Scan results go to /data/local/tmp/ojbs/scan.log
  *
  * Build (aarch64 static, runs as root via su on Android):
@@ -454,7 +456,7 @@ static void discover_pawn(void)
        Also try two-hop: pawn→ptr→ptr2→position. */
     int best_ci = -1;
     int best_rc = 0, best_pos = 0;
-    double best_mag = 0;
+    double best_score = -1e9;
     bool best_is_float = false;
     int best_hops = 0;
 
@@ -484,10 +486,12 @@ static void discover_pawn(void)
 
                 logboth("    PC+0x%X → pawn: RC@+0x%X → 0x%llx pos_d@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
                         cands[ci].off, rcoff, (unsigned long long)rcptr, poff, x, y, z, mag);
-                if (mag > best_mag) {
+                { double sc = -fabs(log10(mag / 50000.0));
+                  if (fabs(x) < 1.0 || fabs(y) < 1.0 || fabs(z) < 1.0) sc -= 2.0;
+                  if (sc > best_score) {
                     best_ci = ci; best_rc = rcoff; best_pos = poff;
-                    best_mag = mag; best_is_float = false; best_hops = 1;
-                }
+                    best_score = sc; best_is_float = false; best_hops = 1;
+                } }
                 break;
             }
 
@@ -505,10 +509,12 @@ static void discover_pawn(void)
                 logboth("    PC+0x%X → pawn: RC@+0x%X → 0x%llx pos_f@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
                         cands[ci].off, rcoff, (unsigned long long)rcptr, poff,
                         (double)fx, (double)fy, (double)fz, mag);
-                if (mag > best_mag) {
+                { double sc = -fabs(log10(mag / 50000.0));
+                  if (fabsf(fx) < 1.0f || fabsf(fy) < 1.0f || fabsf(fz) < 1.0f) sc -= 2.0;
+                  if (sc > best_score) {
                     best_ci = ci; best_rc = rcoff; best_pos = poff;
-                    best_mag = mag; best_is_float = true; best_hops = 1;
-                }
+                    best_score = sc; best_is_float = true; best_hops = 1;
+                } }
                 break;
             }
 
@@ -535,10 +541,12 @@ static void discover_pawn(void)
 
                         logboth("    PC+0x%X → pawn: RC@+0x%X → hop2@+0x%X → 0x%llx pos_d@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
                                 cands[ci].off, rcoff, hop2, (unsigned long long)p2, poff, x, y, z, mag);
-                        if (mag > best_mag) {
+                        { double sc = -fabs(log10(mag / 50000.0));
+                          if (fabs(x) < 1.0 || fabs(y) < 1.0 || fabs(z) < 1.0) sc -= 2.0;
+                          if (sc > best_score) {
                             best_ci = ci; best_rc = rcoff; best_pos = poff;
-                            best_mag = mag; best_is_float = false; best_hops = 2;
-                        }
+                            best_score = sc; best_is_float = false; best_hops = 2;
+                        } }
                         break;
                     }
                     if (best_hops == 2) continue;
@@ -556,10 +564,12 @@ static void discover_pawn(void)
                         logboth("    PC+0x%X → pawn: RC@+0x%X → hop2@+0x%X → 0x%llx pos_f@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
                                 cands[ci].off, rcoff, hop2, (unsigned long long)p2, poff,
                                 (double)fx, (double)fy, (double)fz, mag);
-                        if (mag > best_mag) {
+                        { double sc = -fabs(log10(mag / 50000.0));
+                          if (fabsf(fx) < 1.0f || fabsf(fy) < 1.0f || fabsf(fz) < 1.0f) sc -= 2.0;
+                          if (sc > best_score) {
                             best_ci = ci; best_rc = rcoff; best_pos = poff;
-                            best_mag = mag; best_is_float = true; best_hops = 2;
-                        }
+                            best_score = sc; best_is_float = true; best_hops = 2;
+                        } }
                         break;
                     }
                 }
@@ -1026,16 +1036,27 @@ static bool scan_gworld(void)
 
 typedef struct { uint64_t data; uint32_t cnt; int div; int off; } tarr_t;
 
+#define MAX_EXTRA_ARRS 5
+static tarr_t g_extra_arrs[MAX_EXTRA_ARRS];
+static int g_nextra;
+
 static uint64_t find_pl(tarr_t *best)
 {
-    uint8_t wb[0x1000];
+    g_nextra = 0;
+
+    uint8_t wb[0x2000];
     if (!mem_read(&g_tgt, g_world, wb, sizeof(wb))) return 0;
 
-    struct { uint64_t addr; uint32_t wo; int div; int cnt; uint8_t buf[0x800]; } pls[30];
+    struct {
+        uint64_t addr; uint32_t wo;
+        int div; int cnt;
+        int max_cnt; int max_off; uint64_t max_data;
+        uint8_t buf[0x1800];
+    } pls[15];
     int npl = 0;
     int n_ptr = 0;
 
-    for (uint32_t wo = 0x80; wo + 8 <= 0x1000 && npl < 30; wo += 8) {
+    for (uint32_t wo = 0x80; wo + 8 <= 0x2000 && npl < 15; wo += 8) {
         uint64_t cand;
         memcpy(&cand, wb + wo, 8);
         if (!ptr_ok(cand)) continue;
@@ -1044,11 +1065,14 @@ static uint64_t find_pl(tarr_t *best)
         bool dup = false;
         for (int i = 0; i < npl; i++) if (pls[i].addr == cand) { dup = true; break; }
         if (dup) continue;
-        uint8_t lb[0x800];
-        if (!mem_read(&g_tgt, cand, lb, sizeof(lb))) continue;
+        if (!mem_read(&g_tgt, cand, pls[npl].buf, 0x1800)) continue;
+        uint8_t *lb = pls[npl].buf;
 
         int bdiv = 0, bcnt = 0, boff = 0;
-        for (int ao = 0; ao + 16 <= 0x800; ao += 8) {
+        int mcnt = 0, moff = 0;
+        uint64_t mdata = 0;
+
+        for (int ao = 0; ao + 16 <= 0x1800; ao += 8) {
             uint64_t dp; uint32_t cnt2, cap;
             memcpy(&dp, lb + ao, 8);
             memcpy(&cnt2, lb + ao + 8, 4);
@@ -1061,42 +1085,48 @@ static uint64_t find_pl(tarr_t *best)
             if (v < 2) continue;
             int d = score_div(dp, cnt2);
             if (d > bdiv) { bdiv = d; bcnt = (int)cnt2; boff = ao; }
+            if ((int)cnt2 > mcnt) { mcnt = (int)cnt2; moff = ao; mdata = dp; }
         }
-        if (bdiv > 0)
-            logboth("  PL cand: world+0x%X → 0x%llx best_div=%d best_cnt=%d arr_off=0x%X\n",
-                    wo, (unsigned long long)cand, bdiv, bcnt, boff);
+        if (bdiv > 0 || mcnt >= 50)
+            logboth("  PL cand: world+0x%X → 0x%llx div=%d divcnt=%d maxcnt=%d maxoff=0x%X\n",
+                    wo, (unsigned long long)cand, bdiv, bcnt, mcnt, moff);
         pls[npl].addr = cand;
         pls[npl].wo = wo;
         pls[npl].div = bdiv;
         pls[npl].cnt = bcnt;
-        memcpy(pls[npl].buf, lb, sizeof(lb));
+        pls[npl].max_cnt = mcnt;
+        pls[npl].max_off = moff;
+        pls[npl].max_data = mdata;
         npl++;
     }
 
     logboth("  PL scan: %d ptr in world, %d candidati unici\n", n_ptr, npl);
 
-    /* pick PL: composite score = div * log2(cnt).
-       A large array (19130, div=7, score=100) beats a small one (108, div=8, score=54). */
+    /* pick PL: massive boost for PLs with large TArrays (cnt >= 100).
+       Otherwise composite score = div * log2(cnt). */
     int bp = -1;
     double bp_score = 0;
     for (int i = 0; i < npl; i++) {
-        if (pls[i].div <= 0) continue;
-        double sc = (double)pls[i].div * log2(pls[i].cnt > 1 ? (double)pls[i].cnt : 2.0);
-        if (bp < 0 || sc > bp_score) { bp = i; bp_score = sc; }
+        double sc = 0;
+        if (pls[i].div > 0)
+            sc = (double)pls[i].div * log2(pls[i].cnt > 1 ? (double)pls[i].cnt : 2.0);
+        if (pls[i].max_cnt >= 100)
+            sc += log2((double)pls[i].max_cnt) * 5.0;
+        if (sc > 0 && (bp < 0 || sc > bp_score)) { bp = i; bp_score = sc; }
     }
     if (bp < 0) {
-        logboth("  PL: nessun candidato con div>0\n");
+        logboth("  PL: nessun candidato valido\n");
         return 0;
     }
 
-    logboth("  PL scelto: world+0x%X → 0x%llx div=%d\n",
-            pls[bp].wo, (unsigned long long)pls[bp].addr, pls[bp].div);
+    logboth("  PL scelto: world+0x%X → 0x%llx div=%d maxcnt=%d\n",
+            pls[bp].wo, (unsigned long long)pls[bp].addr, pls[bp].div, pls[bp].max_cnt);
 
     uint8_t *lb = pls[bp].buf;
-    tarr_t arrs[40];
+    tarr_t arrs[60];
     int narr = 0;
 
-    for (int ao = 0; ao + 16 <= 0x800 && narr < 40; ao += 8) {
+    for (int ao = 0; ao + 16 <= 0x1800 && narr < 60; ao += 8) {
         uint64_t dp; uint32_t cnt2, cap;
         memcpy(&dp, lb + ao, 8);
         memcpy(&cnt2, lb + ao + 8, 4);
@@ -1108,25 +1138,52 @@ static uint64_t find_pl(tarr_t *best)
         for (int j = 0; j < 5; j++) if (ptr_ok(el[j])) v++;
         if (v < 2) continue;
         int d = score_div(dp, cnt2);
-        if (d >= 1)
+        if (d >= 1 || cnt2 >= 50)
             logboth("    TArray off=0x%X cnt=%u div=%d\n", ao, cnt2, d);
         arrs[narr++] = (tarr_t){dp, cnt2, d, ao};
     }
 
+    /* prefer large arrays (cnt >= 100) over diverse small ones */
     int bi = -1;
-    for (int i = 0; i < narr; i++)
+    int bi_cnt = -1;
+    for (int i = 0; i < narr; i++) {
+        if ((int)arrs[i].cnt >= 100 && (bi_cnt < 0 || arrs[i].cnt > arrs[bi_cnt].cnt))
+            bi_cnt = i;
         if (arrs[i].div >= 1 &&
             (bi < 0 || arrs[i].div > arrs[bi].div ||
             (arrs[i].div == arrs[bi].div && arrs[i].cnt > arrs[bi].cnt)))
             bi = i;
+    }
+    if (bi_cnt >= 0) bi = bi_cnt;
 
     if (bi < 0) {
-        logboth("  PL: nessun TArray con div>=1\n");
+        logboth("  PL: nessun TArray valido\n");
         return 0;
     }
-    logboth("  PL TArray scelto: off=0x%X cnt=%u div=%d\n",
-            arrs[bi].off, arrs[bi].cnt, arrs[bi].div);
+    logboth("  PL TArray scelto: off=0x%X cnt=%u div=%d%s\n",
+            arrs[bi].off, arrs[bi].cnt, arrs[bi].div,
+            bi_cnt >= 0 ? " (count-priority)" : "");
     *best = arrs[bi];
+
+    /* collect extra TArrays from other PLs for multi-source scan */
+    for (int pi = 0; pi < npl && g_nextra < MAX_EXTRA_ARRS; pi++) {
+        if (pi == bp) continue;
+        if (pls[pi].max_cnt >= 10 && pls[pi].max_data &&
+            pls[pi].max_data != best->data) {
+            g_extra_arrs[g_nextra].data = pls[pi].max_data;
+            g_extra_arrs[g_nextra].cnt = (uint32_t)pls[pi].max_cnt;
+            g_extra_arrs[g_nextra].div = 0;
+            g_extra_arrs[g_nextra].off = pls[pi].max_off;
+            g_nextra++;
+        }
+    }
+    if (g_nextra > 0)
+        logboth("  extra arrays: %d from other PLs (", g_nextra);
+    for (int ei = 0; ei < g_nextra; ei++)
+        logboth("%scnt=%u", ei ? ", " : "", g_extra_arrs[ei].cnt);
+    if (g_nextra > 0)
+        logboth(")\n");
+
     return pls[bp].addr;
 }
 
@@ -1759,9 +1816,13 @@ static void run_loop(void)
 
                 if (g_pos_chain_ok && g_pawn_vt) {
                     collect_pawns(pl_arr.data, pl_arr.cnt);
+                    for (int ei = 0; ei < g_nextra && g_nents == 0; ei++)
+                        collect_pawns(g_extra_arrs[ei].data, g_extra_arrs[ei].cnt);
                 }
                 if (g_nents == 0) {
                     collect_ents(pl_arr.data, pl_arr.cnt);
+                    for (int ei = 0; ei < g_nextra && g_nents < 5; ei++)
+                        collect_ents(g_extra_arrs[ei].data, g_extra_arrs[ei].cnt);
                     uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
                     if (dom) follow_cells(&pl_arr, dom);
                 }
@@ -1816,7 +1877,7 @@ int main(int argc, char **argv)
     else
         fprintf(stderr, "!!! log file non apribile, solo stderr\n");
 
-    logboth("=== ojbsd v27 — PL fix + float/2-hop pawn scan ===\n");
+    logboth("=== ojbsd v28 — expanded PL + count-priority + multi-PL ===\n");
     logboth("Apri Fortnite e entra in partita!\n");
     logboth("Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -1882,6 +1943,11 @@ int main(int argc, char **argv)
         if (g_pos_chain_ok && g_pawn_vt) {
             logboth("  collect_pawns (vtable filter + RC chain)...\n");
             from_pawns = collect_pawns(pl_arr.data, pl_arr.cnt);
+            /* multi-PL: try extra arrays if primary found nothing */
+            for (int ei = 0; ei < g_nextra && from_pawns == 0; ei++) {
+                logboth("  collect_pawns extra[%d] cnt=%u...\n", ei, g_extra_arrs[ei].cnt);
+                from_pawns += collect_pawns(g_extra_arrs[ei].data, g_extra_arrs[ei].cnt);
+            }
         }
 
         /* fallback: old broad scan if pawn method found nothing */
@@ -1889,6 +1955,11 @@ int main(int argc, char **argv)
         if (g_nents == 0) {
             logboth("  fallback: scansione ampia...\n");
             from_pl = collect_ents(pl_arr.data, pl_arr.cnt);
+            /* multi-PL fallback */
+            for (int ei = 0; ei < g_nextra && g_nents < 5; ei++) {
+                logboth("  collect_ents extra[%d] cnt=%u...\n", ei, g_extra_arrs[ei].cnt);
+                from_pl += collect_ents(g_extra_arrs[ei].data, g_extra_arrs[ei].cnt);
+            }
 
             uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
             int cells = 0;
@@ -1898,8 +1969,8 @@ int main(int argc, char **argv)
             }
             logboth("  celle=%d | entita totali=%d\n", cells, g_nents);
         }
-        logboth("  PL: cnt=%u div=%d pawns=%d fallback=%d totale=%d\n",
-                pl_arr.cnt, pl_arr.div, from_pawns, from_pl, g_nents);
+        logboth("  PL: cnt=%u div=%d pawns=%d fallback=%d extra=%d totale=%d\n",
+                pl_arr.cnt, pl_arr.div, from_pawns, from_pl, g_nextra, g_nents);
 
         /* vtable census */
         {
