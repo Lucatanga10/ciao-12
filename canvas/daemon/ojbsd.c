@@ -1,7 +1,8 @@
 /*
- * ojbsd v22 — flex scanner + file log.
+ * ojbsd v23 — new-season offsets from flex scanner + FOV runtime scan.
+ *             GWorld RVA 0x15806870, chain 0x110/0x200/0x18/0x280.
+ *             FOV scanned at runtime if hardcoded offset fails.
  *             Scan results go to /data/local/tmp/ojbs/scan.log
- *             so Termux overflow can't eat them.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -28,21 +29,20 @@
 
 /* ---- build-dependent config ---- */
 
-/* [rva 0x19cec360 | build CL-60803671-Android | heapscan v8 | verified live] */
-#define GWORLD_RVA   0x19cec360ULL
+/* [rva 0x15806870 | build dec-2026 | flex scanner v21 | unverified] */
+#define GWORLD_RVA   0x15806870ULL
 
-/* chain: GWorld→+0x170 GI→+0x168 LParray→[0]→+0x20 PC→+0x338 PCM */
-#define OFF_GI       0x170
-#define OFF_LP_ARR   0x168
-#define OFF_PC       0x20
-#define OFF_PCM      0x338
+/* chain: GWorld→+0x110 GI→+0x200 LParray→[0]→+0x18 PC→+0x280 PCM */
+#define OFF_GI       0x110
+#define OFF_LP_ARR   0x200
+#define OFF_PC       0x18
+#define OFF_PCM      0x280
 
-/* [pcm+0x15B0 | build CL-60803671-Android | heapscan v8 | verified live: 79.5] */
+/* [pcm+unknown | build dec-2026 | flex scanner gave NaN at 0x1018 | needs FOV scan] */
 #define OFF_FOV      0x15B0
 
-/* [rva 0x1378e0b0 | build CL-60803671-Android | v16 log | verified live: main pawn class] */
+/* old build vtables — stale, kept for census display only */
 #define PAWN_VT_RVA_1  0x1378e0b0ULL
-/* [rva 0x1378d730 | build CL-60803671-Android | v16 log | verified live: variant pawn class] */
 #define PAWN_VT_RVA_2  0x1378d730ULL
 #define PAWN_VT_COUNT  2
 
@@ -110,6 +110,7 @@ static void logboth(const char *fmt, ...)
 
 static uint64_t g_world, g_pc, g_pcm, g_lp;
 static double   g_fov;
+static int      g_fov_off;  /* runtime-discovered FOV offset in PCM */
 
 static ent_t g_ents[MAX_ENTS];
 static int   g_nents;
@@ -269,9 +270,28 @@ static bool walk_chain(void)
     if (!rptr(g_pc + OFF_PCM, &g_pcm)) return false;
 
     float fov;
-    if (!mem_read(&g_tgt, g_pcm + OFF_FOV, &fov, 4)) return false;
-    if (fov < 30.0f || fov > 150.0f) return false;
-    g_fov = (double)fov;
+    if (mem_read(&g_tgt, g_pcm + OFF_FOV, &fov, 4) &&
+        isfinite(fov) && fov >= 30.0f && fov <= 150.0f) {
+        g_fov = (double)fov;
+        g_fov_off = OFF_FOV;
+        return true;
+    }
+
+    uint8_t pcmbuf[0x2000];
+    if (!mem_read(&g_tgt, g_pcm, pcmbuf, sizeof(pcmbuf))) return false;
+    for (int off = 0x800; off + 4 <= 0x2000; off += 4) {
+        float f;
+        memcpy(&f, pcmbuf + off, 4);
+        if (isfinite(f) && f >= 60.0f && f <= 120.0f) {
+            logboth("  FOV trovato via scan: PCM+0x%X = %.1f\n", off, f);
+            g_fov = (double)f;
+            g_fov_off = off;
+            return true;
+        }
+    }
+    g_fov = 80.0;
+    g_fov_off = 0;
+    logboth("  FOV non trovato, default 80.0\n");
     return true;
 }
 
@@ -374,7 +394,8 @@ static bool scan_exact(void)
             uint64_t rva = (addr + off) - g_tgt.module_base;
             logboth("\n  >>> EXACT HIT RVA=0x%llx FOV=%.1f <<<\n", (unsigned long long)rva, fov);
             g_world = val; g_lp = lp0; g_pc = pc; g_pcm = pcm;
-            g_fov = (fov > 50 && fov < 150) ? (double)fov : 80.0;
+            g_fov = (isfinite(fov) && fov > 50 && fov < 150) ? (double)fov : 80.0;
+            g_fov_off = OFF_FOV;
             found = true;
         }
 
@@ -500,13 +521,13 @@ static bool scan_flex(void)
                         if (!mem_read(&g_tgt, pcm, &mv, 8)) continue;
                         if (!mem_in_module(&g_tgt, mv)) continue;
 
-                        uint8_t pcmbuf[0x1800];
+                        uint8_t pcmbuf[0x2000];
                         if (!mem_read(&g_tgt, pcm, pcmbuf, sizeof(pcmbuf))) continue;
 
-                        for (int fov_off = 0x1000; fov_off + 4 <= 0x1800; fov_off += 4) {
+                        for (int fov_off = 0x800; fov_off + 4 <= 0x2000; fov_off += 4) {
                             float fov;
                             memcpy(&fov, pcmbuf + fov_off, 4);
-                            if (fov < 60.0f || fov > 100.0f) continue;
+                            if (!isfinite(fov) || fov < 60.0f || fov > 120.0f) continue;
 
                             logboth("\n\n========== FLEX HIT ==========\n");
                             logboth("  GW RVA = 0x%llx\n", (unsigned long long)cand_rvas[ci]);
@@ -521,6 +542,7 @@ static bool scan_flex(void)
 
                             g_world = gw; g_lp = lp0; g_pc = pc; g_pcm = pcm;
                             g_fov = (double)fov;
+                            g_fov_off = fov_off;
                             found = true;
                             break;
                         }
@@ -555,7 +577,7 @@ static uint64_t find_pl(tarr_t *best)
     struct { uint64_t addr; uint32_t wo; int div; uint8_t buf[0x600]; } pls[20];
     int npl = 0;
 
-    for (uint32_t wo = 0x280; wo <= 0x380 && npl < 20; wo += 8) {
+    for (uint32_t wo = 0x100; wo <= 0x600 && npl < 20; wo += 8) {
         uint64_t cand;
         memcpy(&cand, wb + wo, 8);
         if (!ptr_ok(cand)) continue;
@@ -927,10 +949,17 @@ static void find_local_pawn(void)
 
 static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
 {
-    float fov_f;
-    if (!mem_read(&g_tgt, g_pcm + OFF_FOV, &fov_f, 4)) return false;
-    if (fov_f < 30.0f || fov_f > 150.0f) return false;
-    *fov = (double)fov_f;
+    if (g_fov_off > 0) {
+        float fov_f;
+        if (mem_read(&g_tgt, g_pcm + g_fov_off, &fov_f, 4) &&
+            isfinite(fov_f) && fov_f >= 30.0f && fov_f <= 150.0f) {
+            *fov = (double)fov_f;
+        } else {
+            *fov = g_fov;
+        }
+    } else {
+        *fov = g_fov > 0 ? g_fov : 80.0;
+    }
 
     if (!g_touch_ok) return false;
 
@@ -1273,7 +1302,7 @@ int main(int argc, char **argv)
     else
         fprintf(stderr, "!!! log file non apribile, solo stderr\n");
 
-    logboth("=== ojbsd v22 — flex scanner + file log ===\n");
+    logboth("=== ojbsd v23 — new offsets + FOV scan ===\n");
     logboth("Apri Fortnite e entra in partita!\n");
     logboth("Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
