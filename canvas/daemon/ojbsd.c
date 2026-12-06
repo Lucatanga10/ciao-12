@@ -1,14 +1,6 @@
 /*
- * ojbsd v19 — movement filter: draw everything initially, then fade
- *             static objects after a grace period.
- *
- * Key changes from v18:
- * - Removed vtable check from build_boxes (back to v16 draw-all approach)
- * - Movement filter: after 500 frames, skip entities that haven't moved
- * - Simplified camera: back to v16 priority (most movement wins)
- * - Local pawn via PC buffer scan (find_local_pawn)
- * - is_local skip in build_boxes
- * - Increased buffers to 0x800
+ * ojbsd v20 — auto-scanner: finds new GWorld after game updates.
+ *             Falls back to brute-force module scan when hardcoded RVA fails.
  *
  * Build (aarch64 static, runs as root via su on Android):
  *   aarch64-linux-gnu-gcc -static -O2 -std=c11 \
@@ -264,6 +256,124 @@ static bool walk_chain(void)
     if (fov < 30.0f || fov > 150.0f) return false;
     g_fov = (double)fov;
     return true;
+}
+
+/* ---- GWorld auto-scanner ---- */
+
+#define SCAN_CHUNK   0x400000   /* 4 MB per read */
+#define SCAN_TAIL    0xC800000  /* scan last 200 MB of module */
+
+static bool scan_try_chain(uint64_t gw_ptr)
+{
+    if (gw_ptr >= g_tgt.module_base && gw_ptr < g_tgt.module_end) return false;
+
+    uint64_t vt;
+    if (!mem_read(&g_tgt, gw_ptr, &vt, 8)) return false;
+    if (!mem_in_module(&g_tgt, vt)) return false;
+
+    uint64_t gi;
+    if (!rptr(gw_ptr + OFF_GI, &gi)) return false;
+    uint64_t gi_vt;
+    if (!mem_read(&g_tgt, gi, &gi_vt, 8)) return false;
+    if (!mem_in_module(&g_tgt, gi_vt)) return false;
+
+    uint64_t lp_data;
+    if (!rptr(gi + OFF_LP_ARR, &lp_data)) return false;
+    uint64_t lp0;
+    if (!rptr(lp_data, &lp0)) return false;
+    uint64_t pc;
+    if (!rptr(lp0 + OFF_PC, &pc)) return false;
+    uint64_t pc_vt;
+    if (!mem_read(&g_tgt, pc, &pc_vt, 8)) return false;
+    if (!mem_in_module(&g_tgt, pc_vt)) return false;
+
+    uint64_t pcm;
+    if (!rptr(pc + OFF_PCM, &pcm)) return false;
+    uint64_t pcm_vt;
+    if (!mem_read(&g_tgt, pcm, &pcm_vt, 8)) return false;
+    if (!mem_in_module(&g_tgt, pcm_vt)) return false;
+
+    float fov;
+    if (mem_read(&g_tgt, pcm + OFF_FOV, &fov, 4) && fov > 50.0f && fov < 150.0f) {
+        fprintf(stderr, "    HIT con FOV=%.1f\n", fov);
+    } else {
+        fprintf(stderr, "    HIT (FOV offset potrebbe essere cambiato)\n");
+    }
+
+    fprintf(stderr, "    GW=0x%llx GI=0x%llx LP=0x%llx PC=0x%llx PCM=0x%llx\n",
+            (unsigned long long)gw_ptr, (unsigned long long)gi,
+            (unsigned long long)lp0, (unsigned long long)pc,
+            (unsigned long long)pcm);
+
+    g_world = gw_ptr;
+    g_lp = lp0;
+    g_pc = pc;
+    g_pcm = pcm;
+    if (fov > 50.0f && fov < 150.0f)
+        g_fov = (double)fov;
+    else
+        g_fov = 80.0;
+
+    return true;
+}
+
+static bool scan_gworld(void)
+{
+    uint64_t mod_size = g_tgt.module_end - g_tgt.module_base;
+    uint64_t scan_size = SCAN_TAIL;
+    if (scan_size > mod_size) scan_size = mod_size;
+
+    uint64_t scan_start = g_tgt.module_base + mod_size - scan_size;
+
+    fprintf(stderr, "\n=== SCAN GWorld ===\n");
+    fprintf(stderr, "  range: RVA 0x%llx — 0x%llx (%llu MB)\n",
+            (unsigned long long)(scan_start - g_tgt.module_base),
+            (unsigned long long)mod_size,
+            (unsigned long long)(scan_size / (1024*1024)));
+
+    uint8_t *chunk = malloc(SCAN_CHUNK);
+    if (!chunk) { fprintf(stderr, "  malloc fallito\n"); return false; }
+
+    int chunks_done = 0;
+    int total_chunks = (int)((scan_size + SCAN_CHUNK - 1) / SCAN_CHUNK);
+    bool found = false;
+
+    for (uint64_t addr = scan_start; addr < g_tgt.module_end && !found; addr += SCAN_CHUNK) {
+        uint64_t left = g_tgt.module_end - addr;
+        size_t read_sz = left < SCAN_CHUNK ? (size_t)left : SCAN_CHUNK;
+
+        if (!mem_read(&g_tgt, addr, chunk, read_sz)) {
+            chunks_done++;
+            continue;
+        }
+
+        for (size_t off = 0; off + 8 <= read_sz && !found; off += 8) {
+            uint64_t val;
+            memcpy(&val, chunk + off, 8);
+            if (!ptr_ok(val)) continue;
+            if (val >= g_tgt.module_base && val < g_tgt.module_end) continue;
+
+            if (scan_try_chain(val)) {
+                uint64_t rva = (addr + off) - g_tgt.module_base;
+                fprintf(stderr, "\n  >>> NUOVO GWorld RVA = 0x%llx <<<\n\n", (unsigned long long)rva);
+                found = true;
+            }
+        }
+
+        chunks_done++;
+        if (chunks_done % 2 == 0 || found) {
+            fprintf(stderr, "\r  scan... %d/%d (%d%%)   ",
+                    chunks_done, total_chunks,
+                    (int)(100 * chunks_done / total_chunks));
+        }
+    }
+
+    free(chunk);
+
+    if (!found)
+        fprintf(stderr, "\n  scan completo — nessun GWorld trovato\n");
+
+    return found;
 }
 
 /* ---- PersistentLevel and best TArray ---- */
@@ -990,7 +1100,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v19 — movement filter ===\n");
+    fprintf(stderr, "=== ojbsd v20 — auto-scanner ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -1019,10 +1129,15 @@ int main(int argc, char **argv)
                 (unsigned long long)g_tgt.module_base,
                 (unsigned long long)g_tgt.module_end);
 
-        if (!walk_chain()) {
-            fprintf(stderr, "  chain fallita (sei in partita?)\n");
-            sleep(5);
-            continue;
+        bool chain_ok = walk_chain();
+        if (!chain_ok) {
+            fprintf(stderr, "  chain con RVA hardcoded fallita — lancio scanner...\n");
+            chain_ok = scan_gworld();
+            if (!chain_ok) {
+                fprintf(stderr, "  scanner fallito (sei in partita?)\n");
+                sleep(5);
+                continue;
+            }
         }
         fprintf(stderr, "  world=0x%llx pc=0x%llx pcm=0x%llx fov=%.1f\n",
                 (unsigned long long)g_world,
