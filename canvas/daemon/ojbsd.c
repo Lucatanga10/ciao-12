@@ -261,119 +261,267 @@ static bool walk_chain(void)
 /* ---- GWorld auto-scanner ---- */
 
 #define SCAN_CHUNK   0x400000   /* 4 MB per read */
-#define SCAN_TAIL    0xC800000  /* scan last 200 MB of module */
 
-static bool scan_try_chain(uint64_t gw_ptr)
+static void dump_maps(void)
 {
-    if (gw_ptr >= g_tgt.module_base && gw_ptr < g_tgt.module_end) return false;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)g_tgt.pid);
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "  maps: non leggibile\n"); return; }
 
-    uint64_t vt;
-    if (!mem_read(&g_tgt, gw_ptr, &vt, 8)) return false;
-    if (!mem_in_module(&g_tgt, vt)) return false;
-
-    uint64_t gi;
-    if (!rptr(gw_ptr + OFF_GI, &gi)) return false;
-    uint64_t gi_vt;
-    if (!mem_read(&g_tgt, gi, &gi_vt, 8)) return false;
-    if (!mem_in_module(&g_tgt, gi_vt)) return false;
-
-    uint64_t lp_data;
-    if (!rptr(gi + OFF_LP_ARR, &lp_data)) return false;
-    uint64_t lp0;
-    if (!rptr(lp_data, &lp0)) return false;
-    uint64_t pc;
-    if (!rptr(lp0 + OFF_PC, &pc)) return false;
-    uint64_t pc_vt;
-    if (!mem_read(&g_tgt, pc, &pc_vt, 8)) return false;
-    if (!mem_in_module(&g_tgt, pc_vt)) return false;
-
-    uint64_t pcm;
-    if (!rptr(pc + OFF_PCM, &pcm)) return false;
-    uint64_t pcm_vt;
-    if (!mem_read(&g_tgt, pcm, &pcm_vt, 8)) return false;
-    if (!mem_in_module(&g_tgt, pcm_vt)) return false;
-
-    float fov;
-    if (mem_read(&g_tgt, pcm + OFF_FOV, &fov, 4) && fov > 50.0f && fov < 150.0f) {
-        fprintf(stderr, "    HIT con FOV=%.1f\n", fov);
-    } else {
-        fprintf(stderr, "    HIT (FOV offset potrebbe essere cambiato)\n");
+    char line[512];
+    int total = 0, unreal = 0;
+    fprintf(stderr, "\n  --- maps (libUnreal/Fortnite) ---\n");
+    while (fgets(line, sizeof(line), f)) {
+        total++;
+        if (strstr(line, "Unreal") || strstr(line, "fortnite") || strstr(line, "Fortnite")) {
+            fprintf(stderr, "  %s", line);
+            unreal++;
+        }
     }
-
-    fprintf(stderr, "    GW=0x%llx GI=0x%llx LP=0x%llx PC=0x%llx PCM=0x%llx\n",
-            (unsigned long long)gw_ptr, (unsigned long long)gi,
-            (unsigned long long)lp0, (unsigned long long)pc,
-            (unsigned long long)pcm);
-
-    g_world = gw_ptr;
-    g_lp = lp0;
-    g_pc = pc;
-    g_pcm = pcm;
-    if (fov > 50.0f && fov < 150.0f)
-        g_fov = (double)fov;
-    else
-        g_fov = 80.0;
-
-    return true;
+    fclose(f);
+    fprintf(stderr, "  --- %d regioni totali, %d rilevanti ---\n\n", total, unreal);
 }
 
-static bool scan_gworld(void)
+static void diag_reads(void)
 {
     uint64_t mod_size = g_tgt.module_end - g_tgt.module_base;
-    uint64_t scan_size = SCAN_TAIL;
-    if (scan_size > mod_size) scan_size = mod_size;
+    uint64_t steps[] = {0, mod_size/4, mod_size/2, mod_size*3/4, mod_size - 0x1000};
+    fprintf(stderr, "  test lettura modulo:\n");
+    for (int i = 0; i < 5; i++) {
+        if (steps[i] >= mod_size) continue;
+        uint64_t addr = g_tgt.module_base + steps[i];
+        uint64_t val = 0;
+        bool ok = mem_read(&g_tgt, addr, &val, 8);
+        fprintf(stderr, "    RVA 0x%llx: %s\n",
+                (unsigned long long)steps[i], ok ? "OK" : "FAIL");
+    }
+}
 
-    uint64_t scan_start = g_tgt.module_base + mod_size - scan_size;
+static bool scan_exact(void)
+{
+    uint64_t mod_size = g_tgt.module_end - g_tgt.module_base;
 
-    fprintf(stderr, "\n=== SCAN GWorld ===\n");
-    fprintf(stderr, "  range: RVA 0x%llx — 0x%llx (%llu MB)\n",
-            (unsigned long long)(scan_start - g_tgt.module_base),
-            (unsigned long long)mod_size,
-            (unsigned long long)(scan_size / (1024*1024)));
+    fprintf(stderr, "\n=== SCAN esatto (modulo intero, %llu MB) ===\n",
+            (unsigned long long)(mod_size / (1024*1024)));
 
     uint8_t *chunk = malloc(SCAN_CHUNK);
-    if (!chunk) { fprintf(stderr, "  malloc fallito\n"); return false; }
+    if (!chunk) return false;
 
-    int chunks_done = 0;
-    int total_chunks = (int)((scan_size + SCAN_CHUNK - 1) / SCAN_CHUNK);
+    int chunks_done = 0, total_chunks = (int)((mod_size + SCAN_CHUNK - 1) / SCAN_CHUNK);
+    int n_heap = 0, n_uobj = 0, n_gi = 0;
     bool found = false;
 
-    for (uint64_t addr = scan_start; addr < g_tgt.module_end && !found; addr += SCAN_CHUNK) {
+    for (uint64_t addr = g_tgt.module_base; addr < g_tgt.module_end && !found; addr += SCAN_CHUNK) {
         uint64_t left = g_tgt.module_end - addr;
-        size_t read_sz = left < SCAN_CHUNK ? (size_t)left : SCAN_CHUNK;
+        size_t rsz = left < SCAN_CHUNK ? (size_t)left : SCAN_CHUNK;
 
-        if (!mem_read(&g_tgt, addr, chunk, read_sz)) {
-            chunks_done++;
-            continue;
-        }
+        if (!mem_read(&g_tgt, addr, chunk, rsz)) { chunks_done++; continue; }
 
-        for (size_t off = 0; off + 8 <= read_sz && !found; off += 8) {
+        for (size_t off = 0; off + 8 <= rsz && !found; off += 8) {
             uint64_t val;
             memcpy(&val, chunk + off, 8);
             if (!ptr_ok(val)) continue;
             if (val >= g_tgt.module_base && val < g_tgt.module_end) continue;
+            n_heap++;
 
-            if (scan_try_chain(val)) {
-                uint64_t rva = (addr + off) - g_tgt.module_base;
-                fprintf(stderr, "\n  >>> NUOVO GWorld RVA = 0x%llx <<<\n\n", (unsigned long long)rva);
-                found = true;
-            }
+            uint64_t vt;
+            if (!mem_read(&g_tgt, val, &vt, 8)) continue;
+            if (!mem_in_module(&g_tgt, vt)) continue;
+            n_uobj++;
+
+            uint64_t gi;
+            if (!rptr(val + OFF_GI, &gi)) continue;
+            uint64_t gv;
+            if (!mem_read(&g_tgt, gi, &gv, 8)) continue;
+            if (!mem_in_module(&g_tgt, gv)) continue;
+            n_gi++;
+
+            uint64_t lpd;
+            if (!rptr(gi + OFF_LP_ARR, &lpd)) continue;
+            uint64_t lp0;
+            if (!rptr(lpd, &lp0)) continue;
+            uint64_t pc;
+            if (!rptr(lp0 + OFF_PC, &pc)) continue;
+            uint64_t pv;
+            if (!mem_read(&g_tgt, pc, &pv, 8)) continue;
+            if (!mem_in_module(&g_tgt, pv)) continue;
+            uint64_t pcm;
+            if (!rptr(pc + OFF_PCM, &pcm)) continue;
+            uint64_t mv;
+            if (!mem_read(&g_tgt, pcm, &mv, 8)) continue;
+            if (!mem_in_module(&g_tgt, mv)) continue;
+
+            float fov;
+            mem_read(&g_tgt, pcm + OFF_FOV, &fov, 4);
+            uint64_t rva = (addr + off) - g_tgt.module_base;
+            fprintf(stderr, "\n  >>> EXACT HIT RVA=0x%llx FOV=%.1f <<<\n", (unsigned long long)rva, fov);
+            g_world = val; g_lp = lp0; g_pc = pc; g_pcm = pcm;
+            g_fov = (fov > 50 && fov < 150) ? (double)fov : 80.0;
+            found = true;
         }
 
         chunks_done++;
-        if (chunks_done % 2 == 0 || found) {
-            fprintf(stderr, "\r  scan... %d/%d (%d%%)   ",
-                    chunks_done, total_chunks,
-                    (int)(100 * chunks_done / total_chunks));
-        }
+        if (chunks_done % 8 == 0)
+            fprintf(stderr, "\r  exact... %d/%d (%d%%)  heap=%d uobj=%d gi=%d  ",
+                    chunks_done, total_chunks, 100*chunks_done/total_chunks, n_heap, n_uobj, n_gi);
     }
 
     free(chunk);
-
-    if (!found)
-        fprintf(stderr, "\n  scan completo — nessun GWorld trovato\n");
-
+    fprintf(stderr, "\n  exact done: heap=%d uobj=%d gi_match=%d found=%d\n", n_heap, n_uobj, n_gi, found);
     return found;
+}
+
+#define MAX_CANDS 30000
+
+static bool scan_flex(void)
+{
+    uint64_t mod_size = g_tgt.module_end - g_tgt.module_base;
+
+    fprintf(stderr, "\n=== SCAN flessibile ===\n");
+    fprintf(stderr, "  fase 1: raccolta UObject dal modulo...\n");
+
+    uint8_t *chunk = malloc(SCAN_CHUNK);
+    uint64_t *cands = malloc(MAX_CANDS * 8);
+    uint64_t *cand_rvas = malloc(MAX_CANDS * 8);
+    if (!chunk || !cands || !cand_rvas) {
+        free(chunk); free(cands); free(cand_rvas);
+        return false;
+    }
+
+    int ncands = 0;
+    int chunks_done = 0, total_chunks = (int)((mod_size + SCAN_CHUNK - 1) / SCAN_CHUNK);
+
+    for (uint64_t addr = g_tgt.module_base; addr < g_tgt.module_end && ncands < MAX_CANDS; addr += SCAN_CHUNK) {
+        uint64_t left = g_tgt.module_end - addr;
+        size_t rsz = left < SCAN_CHUNK ? (size_t)left : SCAN_CHUNK;
+        if (!mem_read(&g_tgt, addr, chunk, rsz)) { chunks_done++; continue; }
+
+        for (size_t off = 0; off + 8 <= rsz && ncands < MAX_CANDS; off += 8) {
+            uint64_t val;
+            memcpy(&val, chunk + off, 8);
+            if (!ptr_ok(val)) continue;
+            if (val >= g_tgt.module_base && val < g_tgt.module_end) continue;
+            uint64_t vt;
+            if (!mem_read(&g_tgt, val, &vt, 8)) continue;
+            if (!mem_in_module(&g_tgt, vt)) continue;
+            cands[ncands] = val;
+            cand_rvas[ncands] = (addr + off) - g_tgt.module_base;
+            ncands++;
+        }
+
+        chunks_done++;
+        if (chunks_done % 8 == 0)
+            fprintf(stderr, "\r  collect... %d/%d  cands=%d  ",
+                    chunks_done, total_chunks, ncands);
+    }
+
+    fprintf(stderr, "\n  fase 1 completa: %d UObject candidati\n", ncands);
+    fprintf(stderr, "  fase 2: chain flessibile su ogni candidato...\n");
+
+    bool found = false;
+    int tested = 0;
+
+    for (int ci = 0; ci < ncands && !found; ci++) {
+        uint64_t gw = cands[ci];
+        uint8_t gwbuf[0x400];
+        if (!mem_read(&g_tgt, gw, gwbuf, sizeof(gwbuf))) continue;
+        tested++;
+
+        if (tested % 2000 == 0)
+            fprintf(stderr, "\r  flex... %d/%d  ", tested, ncands);
+
+        for (int gi_off = 0x100; gi_off + 8 <= 0x400 && !found; gi_off += 8) {
+            uint64_t gi;
+            memcpy(&gi, gwbuf + gi_off, 8);
+            if (!ptr_ok(gi) || gi == gw) continue;
+            if (gi >= g_tgt.module_base && gi < g_tgt.module_end) continue;
+            uint64_t gv;
+            if (!mem_read(&g_tgt, gi, &gv, 8)) continue;
+            if (!mem_in_module(&g_tgt, gv)) continue;
+
+            uint8_t gibuf[0x400];
+            if (!mem_read(&g_tgt, gi, gibuf, sizeof(gibuf))) continue;
+
+            for (int lp_off = 0x100; lp_off + 16 <= 0x400 && !found; lp_off += 8) {
+                uint64_t lpd;
+                uint32_t lpc, lcap;
+                memcpy(&lpd, gibuf + lp_off, 8);
+                memcpy(&lpc, gibuf + lp_off + 8, 4);
+                memcpy(&lcap, gibuf + lp_off + 12, 4);
+                if (!ptr_ok(lpd) || lpc < 1 || lpc > 4 || lcap < lpc || lcap > 16) continue;
+
+                uint64_t lp0;
+                if (!mem_read(&g_tgt, lpd, &lp0, 8)) continue;
+                if (!ptr_ok(lp0)) continue;
+                uint64_t lv;
+                if (!mem_read(&g_tgt, lp0, &lv, 8)) continue;
+                if (!mem_in_module(&g_tgt, lv)) continue;
+
+                uint8_t lpbuf[0x80];
+                if (!mem_read(&g_tgt, lp0, lpbuf, sizeof(lpbuf))) continue;
+
+                for (int pc_off = 0x18; pc_off + 8 <= 0x80 && !found; pc_off += 8) {
+                    uint64_t pc;
+                    memcpy(&pc, lpbuf + pc_off, 8);
+                    if (!ptr_ok(pc) || pc == lp0 || pc == gi) continue;
+                    if (pc >= g_tgt.module_base && pc < g_tgt.module_end) continue;
+                    uint64_t pv;
+                    if (!mem_read(&g_tgt, pc, &pv, 8)) continue;
+                    if (!mem_in_module(&g_tgt, pv)) continue;
+
+                    uint8_t pcbuf[0x600];
+                    if (!mem_read(&g_tgt, pc, pcbuf, sizeof(pcbuf))) continue;
+
+                    for (int pcm_off = 0x200; pcm_off + 8 <= 0x600 && !found; pcm_off += 8) {
+                        uint64_t pcm;
+                        memcpy(&pcm, pcbuf + pcm_off, 8);
+                        if (!ptr_ok(pcm) || pcm == pc) continue;
+                        if (pcm >= g_tgt.module_base && pcm < g_tgt.module_end) continue;
+                        uint64_t mv;
+                        if (!mem_read(&g_tgt, pcm, &mv, 8)) continue;
+                        if (!mem_in_module(&g_tgt, mv)) continue;
+
+                        uint8_t pcmbuf[0x1800];
+                        if (!mem_read(&g_tgt, pcm, pcmbuf, sizeof(pcmbuf))) continue;
+
+                        for (int fov_off = 0x1000; fov_off + 4 <= 0x1800; fov_off += 4) {
+                            float fov;
+                            memcpy(&fov, pcmbuf + fov_off, 4);
+                            if (fov < 60.0f || fov > 100.0f) continue;
+
+                            fprintf(stderr, "\n\n=== FLEX HIT ===\n");
+                            fprintf(stderr, "  GW RVA = 0x%llx\n", (unsigned long long)cand_rvas[ci]);
+                            fprintf(stderr, "  GI_OFF=0x%X  LP_OFF=0x%X  PC_OFF=0x%X  PCM_OFF=0x%X  FOV_OFF=0x%X\n",
+                                    gi_off, lp_off, pc_off, pcm_off, fov_off);
+                            fprintf(stderr, "  FOV=%.1f\n", fov);
+                            fprintf(stderr, "  GW=0x%llx GI=0x%llx LP0=0x%llx PC=0x%llx PCM=0x%llx\n",
+                                    (unsigned long long)gw, (unsigned long long)gi,
+                                    (unsigned long long)lp0, (unsigned long long)pc,
+                                    (unsigned long long)pcm);
+
+                            g_world = gw; g_lp = lp0; g_pc = pc; g_pcm = pcm;
+                            g_fov = (double)fov;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    free(chunk); free(cands); free(cand_rvas);
+    fprintf(stderr, "\n  flex done: tested=%d found=%d\n", tested, found);
+    return found;
+}
+
+static bool scan_gworld(void)
+{
+    dump_maps();
+    diag_reads();
+    if (scan_exact()) return true;
+    return scan_flex();
 }
 
 /* ---- PersistentLevel and best TArray ---- */
@@ -1100,7 +1248,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "=== ojbsd v20 — auto-scanner ===\n");
+    fprintf(stderr, "=== ojbsd v21 — flex scanner ===\n");
     fprintf(stderr, "Apri Fortnite e entra in partita!\n");
     fprintf(stderr, "Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
