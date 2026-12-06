@@ -1,7 +1,9 @@
 /*
- * ojbsd v25 — camera from PCM memory + pawn discovery via PC.
- *             Reads real camera pos/rot/fov from PlayerCameraManager.
- *             Finds local pawn via PlayerController, discovers pawn vtable.
+ * ojbsd v26 — position via RootComponent chain + pawn vtable filter.
+ *             Discovers position offsets by scanning local pawn for
+ *             RootComponent pointer containing Fortnite-scale coords.
+ *             Filters full actor array by pawn vtable.
+ *             PCM camera scan extended to 0x4000.
  *             Scan results go to /data/local/tmp/ojbs/scan.log
  *
  * Build (aarch64 static, runs as root via su on Android):
@@ -113,6 +115,10 @@ static double   g_fov;
 static int      g_fov_off;  /* runtime-discovered FOV offset in PCM */
 static int      g_pcm_cam_off; /* offset of camera POV in PCM (FMinimalViewInfo) */
 static uint64_t g_pawn_vt;     /* discovered player pawn vtable (runtime address) */
+static uint64_t g_pawn_addr;   /* local pawn address */
+static int      g_rc_off;      /* actor → RootComponent pointer offset */
+static int      g_pos_off;     /* RootComponent → position doubles offset */
+static bool     g_pos_chain_ok;/* true if rc_off + pos_off discovered */
 
 static ent_t g_ents[MAX_ENTS];
 static int   g_nents;
@@ -302,13 +308,14 @@ static bool walk_chain(void)
 static int discover_pcm_cam(void)
 {
     if (!g_pcm) return 0;
-    uint8_t buf[0x2000];
+    uint8_t buf[0x4000];
     if (!mem_read(&g_tgt, g_pcm, buf, sizeof(buf))) return 0;
 
     int best_off = 0;
     int n_cands = 0;
 
-    for (int off = 0x200; off + 52 <= 0x2000; off += 4) {
+    /* pattern A: 3 doubles (pos) + 3 doubles (rot) + float (fov) */
+    for (int off = 0x100; off + 52 <= 0x4000; off += 4) {
         double pos[3], rot[3];
         float fov;
         memcpy(pos, buf + off, 24);
@@ -320,17 +327,18 @@ static int discover_pcm_cam(void)
         if (!isfinite(fov) || fov < 50.0f || fov > 130.0f) continue;
         if (fabs(rot[0]) > 360.0 || fabs(rot[1]) > 360.0 || fabs(rot[2]) > 360.0) continue;
         double m = sqrt(pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2]);
-        if (m < 10.0 || m > 1e8) continue;
+        if (m < 1000.0 || m > 1e8) continue;
 
-        logboth("  PCM cam hit: pcm+0x%X pos=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f,%.1f) fov=%.1f\n",
+        logboth("  PCM cam hit A: pcm+0x%X pos=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f,%.1f) fov=%.1f\n",
                 off, pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], fov);
         if (!best_off) best_off = off;
         n_cands++;
         if (n_cands >= 8) break;
     }
 
+    /* pattern B: 3 doubles (pos) + 3 floats (rot) + float (fov) */
     if (!best_off) {
-        for (int off = 0x200; off + 40 <= 0x2000; off += 4) {
+        for (int off = 0x100; off + 40 <= 0x4000; off += 4) {
             double pos[3];
             float rot_f[3], fov;
             memcpy(pos, buf + off, 24);
@@ -342,14 +350,31 @@ static int discover_pcm_cam(void)
             if (!isfinite(fov) || fov < 50.0f || fov > 130.0f) continue;
             if (fabsf(rot_f[0]) > 360.0f || fabsf(rot_f[1]) > 360.0f || fabsf(rot_f[2]) > 360.0f) continue;
             double m = sqrt(pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2]);
-            if (m < 10.0 || m > 1e8) continue;
+            if (m < 1000.0 || m > 1e8) continue;
 
-            logboth("  PCM cam hit (float rot): pcm+0x%X pos=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f,%.1f) fov=%.1f\n",
+            logboth("  PCM cam hit B: pcm+0x%X pos=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f,%.1f) fov=%.1f\n",
                     off, pos[0], pos[1], pos[2],
                     (double)rot_f[0], (double)rot_f[1], (double)rot_f[2], fov);
             if (!best_off) best_off = off;
             n_cands++;
             if (n_cands >= 8) break;
+        }
+    }
+
+    /* pattern C: position-only (3 doubles > 1000 magnitude, Fortnite scale) */
+    if (!best_off) {
+        logboth("  PCM: no cam pattern, scanning for position-only doubles...\n");
+        for (int off = 0x100; off + 24 <= 0x4000; off += 8) {
+            double pos[3];
+            memcpy(pos, buf + off, 24);
+            if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) continue;
+            double m = sqrt(pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2]);
+            if (m < 1000.0 || m > 5e6) continue;
+            if ((fabs(pos[0]) > 100) + (fabs(pos[1]) > 100) + (fabs(pos[2]) > 100) < 2) continue;
+            logboth("  PCM pos-only: pcm+0x%X pos=(%.0f,%.0f,%.0f) mag=%.0f\n",
+                    off, pos[0], pos[1], pos[2], m);
+            n_cands++;
+            if (n_cands >= 10) break;
         }
     }
 
@@ -382,23 +407,24 @@ static bool read_pcm_cam(vec3 *out_pos, rot3 *out_rot, double *out_fov)
     return true;
 }
 
-/* ---- pawn discovery via PlayerController ---- */
+/* ---- pawn discovery via PlayerController + position chain ---- */
 
 static void discover_pawn(void)
 {
     if (!g_pc || !g_pcm) return;
+    g_pawn_addr = 0;
+    g_pawn_vt = 0;
+    g_pos_chain_ok = false;
+    g_rc_off = 0;
+    g_pos_off = 0;
+
     uint8_t pcbuf[0x800];
     if (!mem_read(&g_tgt, g_pc, pcbuf, sizeof(pcbuf))) return;
 
-    vec3 cam = {0};
-    rot3 cr = {0};
-    double cf = 80;
-    bool have_cam = read_pcm_cam(&cam, &cr, &cf);
+    logboth("  pawn scan: PC=0x%llx\n", (unsigned long long)g_pc);
 
-    logboth("  pawn scan: PC=0x%llx cam_ok=%d cam=(%.0f,%.0f,%.0f)\n",
-            (unsigned long long)g_pc, have_cam, cam.x, cam.y, cam.z);
-
-    struct { uint64_t addr; uint64_t vt; int off; double dist; } cands[10];
+    /* find pawn pointer in PC buffer — object with vtable in module */
+    struct { uint64_t addr; uint64_t vt; int off; } cands[10];
     int nc = 0;
 
     for (int off = 0x100; off + 8 <= 0x800 && nc < 10; off += 8) {
@@ -411,66 +437,209 @@ static void discover_pawn(void)
         if (!mem_read(&g_tgt, val, &vt, 8)) continue;
         if (!mem_in_module(&g_tgt, vt)) continue;
 
-        uint8_t abuf[0x400];
-        if (!mem_read(&g_tgt, val, abuf, sizeof(abuf))) continue;
-
-        for (int poff = 0x80; poff + 24 <= 0x400; poff += 8) {
-            double x, y, z;
-            memcpy(&x, abuf + poff, 8);
-            memcpy(&y, abuf + poff + 8, 8);
-            memcpy(&z, abuf + poff + 16, 8);
-            if (!isfinite(x) || !isfinite(y) || !isfinite(z)) continue;
-            double m = sqrt(x*x + y*y + z*z);
-            if (m < 100.0 || m > 1e7) continue;
-
-            double dist = 1e9;
-            if (have_cam) {
-                double dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
-                dist = sqrt(dx*dx + dy*dy + dz*dz);
-            }
-
-            logboth("    PC+0x%X → 0x%llx vt=rva+0x%llx pos_off=0x%X pos=(%.0f,%.0f,%.0f) dist=%.0f\n",
-                    off, (unsigned long long)val,
-                    (unsigned long long)(vt - g_tgt.module_base),
-                    poff, x, y, z, dist);
-
-            bool dup = false;
-            for (int d = 0; d < nc; d++) if (cands[d].addr == val) { dup = true; break; }
-            if (!dup) {
-                cands[nc].addr = val;
-                cands[nc].vt   = vt;
-                cands[nc].off  = off;
-                cands[nc].dist = dist;
-                nc++;
-            }
-            break;
+        bool dup = false;
+        for (int d = 0; d < nc; d++) if (cands[d].addr == val) { dup = true; break; }
+        if (!dup) {
+            cands[nc].addr = val;
+            cands[nc].vt   = vt;
+            cands[nc].off  = off;
+            nc++;
         }
-
-        if (nc >= 10) break;
     }
 
-    if (nc == 0) {
-        logboth("  pawn: nessun candidato trovato in PC\n");
+    logboth("  pawn: %d candidati UObject in PC\n", nc);
+
+    /* for each pawn candidate, scan its buffer for RootComponent:
+       a pointer to an object whose buffer contains Fortnite-scale position doubles */
+    int best_ci = -1;
+    int best_rc = 0, best_pos = 0;
+    double best_mag = 0;
+
+    for (int ci = 0; ci < nc; ci++) {
+        uint8_t abuf[0x800];
+        if (!mem_read(&g_tgt, cands[ci].addr, abuf, sizeof(abuf))) continue;
+
+        for (int rcoff = 0x80; rcoff + 8 <= 0x400; rcoff += 8) {
+            uint64_t rcptr;
+            memcpy(&rcptr, abuf + rcoff, 8);
+            if (!ptr_ok(rcptr)) continue;
+            if (rcptr == cands[ci].addr || rcptr == g_pc || rcptr == g_pcm) continue;
+
+            uint8_t rcbuf[0x400];
+            if (!mem_read(&g_tgt, rcptr, rcbuf, sizeof(rcbuf))) continue;
+
+            /* scan RootComponent for 3 consecutive doubles: Fortnite-scale position */
+            for (int poff = 0x80; poff + 24 <= 0x400; poff += 8) {
+                double x, y, z;
+                memcpy(&x, rcbuf + poff, 8);
+                memcpy(&y, rcbuf + poff + 8, 8);
+                memcpy(&z, rcbuf + poff + 16, 8);
+                if (!isfinite(x) || !isfinite(y) || !isfinite(z)) continue;
+                double mag = sqrt(x*x + y*y + z*z);
+                /* Fortnite coordinates: typical pos magnitude 10000-500000 */
+                if (mag < 1000.0 || mag > 5e6) continue;
+                if ((fabs(x) > 100) + (fabs(y) > 100) + (fabs(z) > 100) < 2) continue;
+
+                logboth("    PC+0x%X → pawn 0x%llx vt=rva+0x%llx: RC@+0x%X → 0x%llx pos@+0x%X (%.0f,%.0f,%.0f) mag=%.0f\n",
+                        cands[ci].off, (unsigned long long)cands[ci].addr,
+                        (unsigned long long)(cands[ci].vt - g_tgt.module_base),
+                        rcoff, (unsigned long long)rcptr, poff, x, y, z, mag);
+
+                if (mag > best_mag) {
+                    best_ci  = ci;
+                    best_rc  = rcoff;
+                    best_pos = poff;
+                    best_mag = mag;
+                }
+                break;
+            }
+        }
+    }
+
+    if (best_ci < 0) {
+        logboth("  pawn: nessun RootComponent con coordinate Fortnite-scale\n");
+
+        /* fallback: pick first candidate as pawn anyway (for vtable) */
+        if (nc > 0) {
+            g_pawn_addr = cands[0].addr;
+            g_pawn_vt = cands[0].vt;
+            logboth("  pawn fallback: PC+0x%X → 0x%llx vt=rva+0x%llx (no pos chain)\n",
+                    cands[0].off, (unsigned long long)cands[0].addr,
+                    (unsigned long long)(g_pawn_vt - g_tgt.module_base));
+
+            /* dump raw doubles from first candidate for diagnostics */
+            uint8_t abuf[0x400];
+            if (mem_read(&g_tgt, g_pawn_addr, abuf, sizeof(abuf))) {
+                logboth("  pawn raw doubles scan:\n");
+                int shown = 0;
+                for (int off = 0x80; off + 24 <= 0x400 && shown < 15; off += 8) {
+                    double x, y, z;
+                    memcpy(&x, abuf + off, 8);
+                    memcpy(&y, abuf + off + 8, 8);
+                    memcpy(&z, abuf + off + 16, 8);
+                    if (!isfinite(x) || !isfinite(y) || !isfinite(z)) continue;
+                    double m = sqrt(x*x + y*y + z*z);
+                    if (m < 0.001 || m > 1e15) continue;
+                    logboth("    pawn+0x%X: (%.1f,%.1f,%.1f) mag=%.1f\n", off, x, y, z, m);
+                    shown++;
+                }
+            }
+
+            /* dump pointer targets from pawn for RootComponent search */
+            if (mem_read(&g_tgt, g_pawn_addr, abuf, sizeof(abuf))) {
+                logboth("  pawn ptr-follow scan (looking for large coords in targets):\n");
+                int shown2 = 0;
+                for (int off = 0x80; off + 8 <= 0x400 && shown2 < 20; off += 8) {
+                    uint64_t ptr;
+                    memcpy(&ptr, abuf + off, 8);
+                    if (!ptr_ok(ptr)) continue;
+                    if (ptr == g_pawn_addr || ptr == g_pc || ptr == g_pcm || ptr == g_world) continue;
+
+                    uint8_t tbuf[0x800];
+                    if (!mem_read(&g_tgt, ptr, tbuf, sizeof(tbuf))) continue;
+
+                    for (int poff = 0x80; poff + 24 <= 0x800; poff += 8) {
+                        double x, y, z;
+                        memcpy(&x, tbuf + poff, 8);
+                        memcpy(&y, tbuf + poff + 8, 8);
+                        memcpy(&z, tbuf + poff + 16, 8);
+                        if (!isfinite(x) || !isfinite(y) || !isfinite(z)) continue;
+                        double m = sqrt(x*x + y*y + z*z);
+                        if (m < 50.0 || m > 1e10) continue;
+                        logboth("    pawn+0x%X → 0x%llx: target+0x%X (%.1f,%.1f,%.1f) mag=%.1f\n",
+                                off, (unsigned long long)ptr, poff, x, y, z, m);
+                        shown2++;
+                        break;
+                    }
+                }
+            }
+        }
         return;
     }
 
-    int best = 0;
-    for (int i = 1; i < nc; i++)
-        if (cands[i].dist < cands[best].dist) best = i;
+    g_pawn_addr = cands[best_ci].addr;
+    g_pawn_vt   = cands[best_ci].vt;
+    g_rc_off    = best_rc;
+    g_pos_off   = best_pos;
+    g_pos_chain_ok = true;
 
-    g_pawn_vt = cands[best].vt;
-    logboth("  PAWN trovato: PC+0x%X → 0x%llx vt=rva+0x%llx dist=%.0f\n",
-            cands[best].off, (unsigned long long)cands[best].addr,
-            (unsigned long long)(g_pawn_vt - g_tgt.module_base),
-            cands[best].dist);
+    logboth("  PAWN trovato: PC+0x%X → 0x%llx vt=rva+0x%llx\n",
+            cands[best_ci].off, (unsigned long long)g_pawn_addr,
+            (unsigned long long)(g_pawn_vt - g_tgt.module_base));
+    logboth("  Position chain: actor+0x%X → RootComponent, RC+0x%X → position\n",
+            g_rc_off, g_pos_off);
 
+    /* mark matching entities as local */
     for (int i = 0; i < g_nents; i++) {
-        uint64_t evtab;
-        if (mem_read(&g_tgt, g_ents[i].actor, &evtab, 8) && evtab == g_pawn_vt) {
+        if (g_ents[i].actor == g_pawn_addr) {
             g_ents[i].is_local = true;
-            logboth("  local pawn e%d matched by vtable\n", i);
+            logboth("  local pawn e%d matched by address\n", i);
         }
     }
+}
+
+/* forward decl */
+static void add_entity(uint64_t sub, uint64_t actor, uint16_t poff,
+                       double x, double y, double z, bool is_local, uint8_t fmt);
+
+/* ---- read position via RootComponent chain ---- */
+
+static bool read_pos_rc(uint64_t actor, double *x, double *y, double *z)
+{
+    if (!g_pos_chain_ok) return false;
+    uint64_t rcptr;
+    if (!rptr(actor + g_rc_off, &rcptr)) return false;
+    double pos[3];
+    if (!mem_read(&g_tgt, rcptr + g_pos_off, pos, 24)) return false;
+    if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) return false;
+    double m = sqrt(pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2]);
+    if (m < 100.0 || m > 5e6) return false;
+    *x = pos[0]; *y = pos[1]; *z = pos[2];
+    return true;
+}
+
+/* ---- collect entities matching pawn vtable using RC chain ---- */
+
+static int collect_pawns(uint64_t arr_data, uint32_t cnt)
+{
+    if (!g_pawn_vt || !g_pos_chain_ok) return 0;
+
+    uint32_t n = cnt > MAX_ACTORS ? MAX_ACTORS : cnt;
+    int batch = 500;
+    int found = 0;
+
+    for (uint32_t start = 0; start < n && g_nents < MAX_ENTS; start += batch) {
+        uint32_t end = start + batch;
+        if (end > n) end = n;
+        uint32_t chunk = end - start;
+
+        uint64_t *actors = calloc(chunk, 8);
+        if (!actors) continue;
+        if (!mem_read(&g_tgt, arr_data + start * 8, actors, chunk * 8)) {
+            free(actors);
+            continue;
+        }
+
+        for (uint32_t i = 0; i < chunk && g_nents < MAX_ENTS; i++) {
+            if (!ptr_ok(actors[i])) continue;
+
+            uint64_t vt;
+            if (!mem_read(&g_tgt, actors[i], &vt, 8)) continue;
+            if (vt != g_pawn_vt) continue;
+
+            double x, y, z;
+            if (!read_pos_rc(actors[i], &x, &y, &z)) continue;
+
+            bool is_local = (actors[i] == g_pawn_addr);
+            add_entity(actors[i], actors[i], 0, x, y, z, is_local, POS_DOUBLE);
+            found++;
+        }
+        free(actors);
+    }
+
+    logboth("  collect_pawns: scanned %u actors, found %d matching vt=rva+0x%llx\n",
+            n, found, (unsigned long long)(g_pawn_vt - g_tgt.module_base));
+    return found;
 }
 
 /* ---- GWorld auto-scanner ---- */
@@ -1245,22 +1414,34 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
 
         double pos[3];
 
-        if (e->fmt == POS_FLOAT) {
-            float fp[3];
-            if (!mem_read(&g_tgt, e->sub + e->pos_off, fp, 12)) {
-                e->fail++;
-                continue;
-            }
-            if (!valid_pos_f(fp[0], fp[1], fp[2])) {
-                e->fail++;
-                continue;
-            }
-            pos[0] = (double)fp[0];
-            pos[1] = (double)fp[1];
-            pos[2] = (double)fp[2];
-        } else {
-            if (!mem_read(&g_tgt, e->sub + e->pos_off, pos, 24) ||
-                !valid_pos(pos[0], pos[1], pos[2])) {
+        /* try RootComponent chain first (reliable for pawns) */
+        bool pos_ok = false;
+        if (g_pos_chain_ok) {
+            pos_ok = read_pos_rc(e->actor, &pos[0], &pos[1], &pos[2]);
+        }
+
+        /* fallback to stored sub+offset */
+        if (!pos_ok) {
+            if (e->fmt == POS_FLOAT) {
+                float fp[3];
+                if (!mem_read(&g_tgt, e->sub + e->pos_off, fp, 12)) {
+                    e->fail++;
+                    continue;
+                }
+                if (!valid_pos_f(fp[0], fp[1], fp[2])) {
+                    e->fail++;
+                    continue;
+                }
+                pos[0] = (double)fp[0];
+                pos[1] = (double)fp[1];
+                pos[2] = (double)fp[2];
+            } else if (e->pos_off > 0) {
+                if (!mem_read(&g_tgt, e->sub + e->pos_off, pos, 24) ||
+                    !valid_pos(pos[0], pos[1], pos[2])) {
+                    e->fail++;
+                    continue;
+                }
+            } else {
                 e->fail++;
                 continue;
             }
@@ -1458,11 +1639,15 @@ static void run_loop(void)
             uint64_t pl = find_pl(&pl_arr);
             if (pl) {
                 g_nents = 0;
-                collect_ents(pl_arr.data, pl_arr.cnt);
-                uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
-                if (dom) follow_cells(&pl_arr, dom);
 
-                find_local_pawn();
+                if (g_pos_chain_ok && g_pawn_vt) {
+                    collect_pawns(pl_arr.data, pl_arr.cnt);
+                }
+                if (g_nents == 0) {
+                    collect_ents(pl_arr.data, pl_arr.cnt);
+                    uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
+                    if (dom) follow_cells(&pl_arr, dom);
+                }
 
                 {
                     int new_n = g_nents;
@@ -1514,7 +1699,7 @@ int main(int argc, char **argv)
     else
         fprintf(stderr, "!!! log file non apribile, solo stderr\n");
 
-    logboth("=== ojbsd v25 — camera PCM + pawn discovery ===\n");
+    logboth("=== ojbsd v26 — RC position chain + pawn vtable ===\n");
     logboth("Apri Fortnite e entra in partita!\n");
     logboth("Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -1563,7 +1748,6 @@ int main(int argc, char **argv)
         logboth("==============================\n");
 
         g_pcm_cam_off = discover_pcm_cam();
-        g_pawn_vt = 0;
 
         g_nents = 0;
         tarr_t pl_arr;
@@ -1574,17 +1758,31 @@ int main(int argc, char **argv)
             continue;
         }
 
-        logboth("  scansione ampia (tutto) + filtro movimento...\n");
-        int from_pl = collect_ents(pl_arr.data, pl_arr.cnt);
-        logboth("  PL: cnt=%u div=%d ent=%d\n", pl_arr.cnt, pl_arr.div, from_pl);
+        /* discover pawn + position chain BEFORE collecting entities */
+        discover_pawn();
 
-        uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
-        int cells = 0;
-        if (dom) {
-            logboth("  seguo celle...\n");
-            cells = follow_cells(&pl_arr, dom);
+        int from_pawns = 0;
+        if (g_pos_chain_ok && g_pawn_vt) {
+            logboth("  collect_pawns (vtable filter + RC chain)...\n");
+            from_pawns = collect_pawns(pl_arr.data, pl_arr.cnt);
         }
-        logboth("  celle=%d | entita totali=%d\n", cells, g_nents);
+
+        /* fallback: old broad scan if pawn method found nothing */
+        int from_pl = 0;
+        if (g_nents == 0) {
+            logboth("  fallback: scansione ampia...\n");
+            from_pl = collect_ents(pl_arr.data, pl_arr.cnt);
+
+            uint64_t dom = find_dom_vt(pl_arr.data, pl_arr.cnt);
+            int cells = 0;
+            if (dom) {
+                logboth("  seguo celle...\n");
+                cells = follow_cells(&pl_arr, dom);
+            }
+            logboth("  celle=%d | entita totali=%d\n", cells, g_nents);
+        }
+        logboth("  PL: cnt=%u div=%d pawns=%d fallback=%d totale=%d\n",
+                pl_arr.cnt, pl_arr.div, from_pawns, from_pl, g_nents);
 
         /* vtable census */
         {
@@ -1640,7 +1838,6 @@ int main(int argc, char **argv)
                     g_ents[ei].is_local ? " <LOCAL>" : "");
         }
 
-        discover_pawn();
         {
             int lc = 0;
             for (int li = 0; li < g_nents; li++) if (g_ents[li].is_local) lc++;
@@ -1648,6 +1845,8 @@ int main(int argc, char **argv)
             if (g_pawn_vt)
                 logboth("  pawn vtable: rva=0x%llx\n",
                         (unsigned long long)(g_pawn_vt - g_tgt.module_base));
+            logboth("  pos chain: %s (RC+0x%X pos+0x%X)\n",
+                    g_pos_chain_ok ? "OK" : "NO", g_rc_off, g_pos_off);
         }
 
         if (g_nents == 0) {
