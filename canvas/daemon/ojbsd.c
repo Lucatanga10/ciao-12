@@ -1,7 +1,7 @@
 /*
- * ojbsd v24 — PL search widened + diagnostic logging.
- *             GWorld found by scanner every run.
- *             PL search: world+0x80..0x1000, TArray cnt>=3, div>=1.
+ * ojbsd v25 — camera from PCM memory + pawn discovery via PC.
+ *             Reads real camera pos/rot/fov from PlayerCameraManager.
+ *             Finds local pawn via PlayerController, discovers pawn vtable.
  *             Scan results go to /data/local/tmp/ojbs/scan.log
  *
  * Build (aarch64 static, runs as root via su on Android):
@@ -51,7 +51,7 @@
 #define PACKAGE      "com.epicgames.fortnite"
 #define MODULE       "libUnreal.so"
 #define MAX_ENTS     500
-#define MAX_ACTORS   3000
+#define MAX_ACTORS   5000
 #define MAX_CELLS    30
 #define ABUF_SZ      0x800
 #define SBUF_SZ      0x800
@@ -111,6 +111,8 @@ static void logboth(const char *fmt, ...)
 static uint64_t g_world, g_pc, g_pcm, g_lp;
 static double   g_fov;
 static int      g_fov_off;  /* runtime-discovered FOV offset in PCM */
+static int      g_pcm_cam_off; /* offset of camera POV in PCM (FMinimalViewInfo) */
+static uint64_t g_pawn_vt;     /* discovered player pawn vtable (runtime address) */
 
 static ent_t g_ents[MAX_ENTS];
 static int   g_nents;
@@ -293,6 +295,182 @@ static bool walk_chain(void)
     g_fov_off = 0;
     logboth("  FOV non trovato, default 80.0\n");
     return true;
+}
+
+/* ---- PCM camera discovery ---- */
+
+static int discover_pcm_cam(void)
+{
+    if (!g_pcm) return 0;
+    uint8_t buf[0x2000];
+    if (!mem_read(&g_tgt, g_pcm, buf, sizeof(buf))) return 0;
+
+    int best_off = 0;
+    int n_cands = 0;
+
+    for (int off = 0x200; off + 52 <= 0x2000; off += 4) {
+        double pos[3], rot[3];
+        float fov;
+        memcpy(pos, buf + off, 24);
+        memcpy(rot, buf + off + 24, 24);
+        memcpy(&fov, buf + off + 48, 4);
+
+        if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) continue;
+        if (!isfinite(rot[0]) || !isfinite(rot[1]) || !isfinite(rot[2])) continue;
+        if (!isfinite(fov) || fov < 50.0f || fov > 130.0f) continue;
+        if (fabs(rot[0]) > 360.0 || fabs(rot[1]) > 360.0 || fabs(rot[2]) > 360.0) continue;
+        double m = sqrt(pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2]);
+        if (m < 10.0 || m > 1e8) continue;
+
+        logboth("  PCM cam hit: pcm+0x%X pos=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f,%.1f) fov=%.1f\n",
+                off, pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], fov);
+        if (!best_off) best_off = off;
+        n_cands++;
+        if (n_cands >= 8) break;
+    }
+
+    if (!best_off) {
+        for (int off = 0x200; off + 40 <= 0x2000; off += 4) {
+            double pos[3];
+            float rot_f[3], fov;
+            memcpy(pos, buf + off, 24);
+            memcpy(rot_f, buf + off + 24, 12);
+            memcpy(&fov, buf + off + 36, 4);
+
+            if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) continue;
+            if (!isfinite(rot_f[0]) || !isfinite(rot_f[1]) || !isfinite(rot_f[2])) continue;
+            if (!isfinite(fov) || fov < 50.0f || fov > 130.0f) continue;
+            if (fabsf(rot_f[0]) > 360.0f || fabsf(rot_f[1]) > 360.0f || fabsf(rot_f[2]) > 360.0f) continue;
+            double m = sqrt(pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2]);
+            if (m < 10.0 || m > 1e8) continue;
+
+            logboth("  PCM cam hit (float rot): pcm+0x%X pos=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f,%.1f) fov=%.1f\n",
+                    off, pos[0], pos[1], pos[2],
+                    (double)rot_f[0], (double)rot_f[1], (double)rot_f[2], fov);
+            if (!best_off) best_off = off;
+            n_cands++;
+            if (n_cands >= 8) break;
+        }
+    }
+
+    logboth("  PCM cam scan: %d candidati, scelto pcm+0x%X\n", n_cands, best_off);
+    return best_off;
+}
+
+static bool read_pcm_cam(vec3 *out_pos, rot3 *out_rot, double *out_fov)
+{
+    if (g_pcm_cam_off <= 0 || !g_pcm) return false;
+
+    uint8_t buf[52];
+    if (!mem_read(&g_tgt, g_pcm + g_pcm_cam_off, buf, 52)) return false;
+
+    double pos[3], rot[3];
+    float fov;
+    memcpy(pos, buf, 24);
+    memcpy(rot, buf + 24, 24);
+    memcpy(&fov, buf + 48, 4);
+
+    if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) return false;
+    if (!isfinite(rot[0]) || !isfinite(rot[1]) || !isfinite(rot[2])) return false;
+    if (!isfinite(fov) || fov < 30.0f || fov > 150.0f) return false;
+
+    *out_pos = vec3_make(pos[0], pos[1], pos[2]);
+    out_rot->pitch = rot[0];
+    out_rot->yaw   = rot[1];
+    out_rot->roll  = rot[2];
+    *out_fov = (double)fov;
+    return true;
+}
+
+/* ---- pawn discovery via PlayerController ---- */
+
+static void discover_pawn(void)
+{
+    if (!g_pc || !g_pcm) return;
+    uint8_t pcbuf[0x800];
+    if (!mem_read(&g_tgt, g_pc, pcbuf, sizeof(pcbuf))) return;
+
+    vec3 cam = {0};
+    rot3 cr = {0};
+    double cf = 80;
+    bool have_cam = read_pcm_cam(&cam, &cr, &cf);
+
+    logboth("  pawn scan: PC=0x%llx cam_ok=%d cam=(%.0f,%.0f,%.0f)\n",
+            (unsigned long long)g_pc, have_cam, cam.x, cam.y, cam.z);
+
+    struct { uint64_t addr; uint64_t vt; int off; double dist; } cands[10];
+    int nc = 0;
+
+    for (int off = 0x100; off + 8 <= 0x800 && nc < 10; off += 8) {
+        uint64_t val;
+        memcpy(&val, pcbuf + off, 8);
+        if (!ptr_ok(val)) continue;
+        if (val == g_pc || val == g_pcm || val == g_world) continue;
+
+        uint64_t vt;
+        if (!mem_read(&g_tgt, val, &vt, 8)) continue;
+        if (!mem_in_module(&g_tgt, vt)) continue;
+
+        uint8_t abuf[0x400];
+        if (!mem_read(&g_tgt, val, abuf, sizeof(abuf))) continue;
+
+        for (int poff = 0x80; poff + 24 <= 0x400; poff += 8) {
+            double x, y, z;
+            memcpy(&x, abuf + poff, 8);
+            memcpy(&y, abuf + poff + 8, 8);
+            memcpy(&z, abuf + poff + 16, 8);
+            if (!isfinite(x) || !isfinite(y) || !isfinite(z)) continue;
+            double m = sqrt(x*x + y*y + z*z);
+            if (m < 100.0 || m > 1e7) continue;
+
+            double dist = 1e9;
+            if (have_cam) {
+                double dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+                dist = sqrt(dx*dx + dy*dy + dz*dz);
+            }
+
+            logboth("    PC+0x%X → 0x%llx vt=rva+0x%llx pos_off=0x%X pos=(%.0f,%.0f,%.0f) dist=%.0f\n",
+                    off, (unsigned long long)val,
+                    (unsigned long long)(vt - g_tgt.module_base),
+                    poff, x, y, z, dist);
+
+            bool dup = false;
+            for (int d = 0; d < nc; d++) if (cands[d].addr == val) { dup = true; break; }
+            if (!dup) {
+                cands[nc].addr = val;
+                cands[nc].vt   = vt;
+                cands[nc].off  = off;
+                cands[nc].dist = dist;
+                nc++;
+            }
+            break;
+        }
+
+        if (nc >= 10) break;
+    }
+
+    if (nc == 0) {
+        logboth("  pawn: nessun candidato trovato in PC\n");
+        return;
+    }
+
+    int best = 0;
+    for (int i = 1; i < nc; i++)
+        if (cands[i].dist < cands[best].dist) best = i;
+
+    g_pawn_vt = cands[best].vt;
+    logboth("  PAWN trovato: PC+0x%X → 0x%llx vt=rva+0x%llx dist=%.0f\n",
+            cands[best].off, (unsigned long long)cands[best].addr,
+            (unsigned long long)(g_pawn_vt - g_tgt.module_base),
+            cands[best].dist);
+
+    for (int i = 0; i < g_nents; i++) {
+        uint64_t evtab;
+        if (mem_read(&g_tgt, g_ents[i].actor, &evtab, 8) && evtab == g_pawn_vt) {
+            g_ents[i].is_local = true;
+            logboth("  local pawn e%d matched by vtable\n", i);
+        }
+    }
 }
 
 /* ---- GWorld auto-scanner ---- */
@@ -971,6 +1149,13 @@ static void find_local_pawn(void)
 
 static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
 {
+    /* priority 1: read camera directly from PCM memory */
+    if (read_pcm_cam(pos, rot, fov)) {
+        g_cam_frame = frame;
+        return true;
+    }
+
+    /* fallback: touch rotation + entity position */
     if (g_fov_off > 0) {
         float fov_f;
         if (mem_read(&g_tgt, g_pcm + g_fov_off, &fov_f, 4) &&
@@ -993,7 +1178,6 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
 
     int best = -1;
 
-    /* priority 1: local player pawn */
     for (int i = 0; i < g_nents; i++) {
         if (g_ents[i].is_local && g_ents[i].fail <= FAIL_LIMIT) {
             best = i;
@@ -1001,7 +1185,6 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
         }
     }
 
-    /* priority 2: existing camera lock */
     if (best < 0 && g_cam_sub) {
         for (int i = 0; i < g_nents; i++) {
             if (g_ents[i].sub == g_cam_sub && g_ents[i].fail <= FAIL_LIMIT) {
@@ -1011,7 +1194,6 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
         }
     }
 
-    /* priority 3: entity with most movement */
     if (best < 0) {
         double best_cum = -1;
         for (int i = 0; i < g_nents; i++) {
@@ -1023,7 +1205,6 @@ static bool read_cam(vec3 *pos, rot3 *rot, double *fov, int frame)
         }
     }
 
-    /* priority 4: first alive entity */
     if (best < 0) {
         for (int i = 0; i < g_nents; i++) {
             if (g_ents[i].fail <= FAIL_LIMIT) { best = i; break; }
@@ -1102,8 +1283,17 @@ static int build_boxes(vec3 cam_pos, basis3 cam_basis, double fov,
 
         if (e->is_local) continue;
 
-        /* movement filter: after grace period, skip static entities */
-        if (frame > GRACE_FRAMES && e->cum_move < MIN_CUM_MOVE) continue;
+        /* distance filter: skip entities too far from camera */
+        double ddx = pos[0] - cam_pos.x;
+        double ddy = pos[1] - cam_pos.y;
+        double ddz = pos[2] - cam_pos.z;
+        double dist_sq = ddx*ddx + ddy*ddy + ddz*ddz;
+        if (dist_sq > 300000.0 * 300000.0) continue;
+
+        /* after grace: prefer movers, but keep close entities too */
+        if (frame > GRACE_FRAMES && e->cum_move < MIN_CUM_MOVE) {
+            if (dist_sq > 50000.0 * 50000.0) continue;
+        }
 
         vec3 feet = vec3_make(pos[0], pos[1], pos[2]);
         vec3 head = vec3_make(pos[0], pos[1], pos[2] + CHAR_HEIGHT);
@@ -1324,7 +1514,7 @@ int main(int argc, char **argv)
     else
         fprintf(stderr, "!!! log file non apribile, solo stderr\n");
 
-    logboth("=== ojbsd v24 — PL fix + diagnostica ===\n");
+    logboth("=== ojbsd v25 — camera PCM + pawn discovery ===\n");
     logboth("Apri Fortnite e entra in partita!\n");
     logboth("Lo scanner parte tra 10 secondi...\n\n");
     for (int s = 10; s > 0; s--) {
@@ -1371,6 +1561,9 @@ int main(int argc, char **argv)
                 (unsigned long long)g_pc,
                 (unsigned long long)g_pcm, g_fov);
         logboth("==============================\n");
+
+        g_pcm_cam_off = discover_pcm_cam();
+        g_pawn_vt = 0;
 
         g_nents = 0;
         tarr_t pl_arr;
@@ -1447,11 +1640,14 @@ int main(int argc, char **argv)
                     g_ents[ei].is_local ? " <LOCAL>" : "");
         }
 
-        find_local_pawn();
+        discover_pawn();
         {
             int lc = 0;
             for (int li = 0; li < g_nents; li++) if (g_ents[li].is_local) lc++;
             logboth("  local pawn: %s (%d)\n", lc > 0 ? "trovato" : "non trovato", lc);
+            if (g_pawn_vt)
+                logboth("  pawn vtable: rva=0x%llx\n",
+                        (unsigned long long)(g_pawn_vt - g_tgt.module_base));
         }
 
         if (g_nents == 0) {
